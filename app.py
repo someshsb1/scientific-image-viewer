@@ -54,7 +54,7 @@ IIP_URL = os.environ.get("NEUROSCOPE_IIP_URL", "http://127.0.0.1/neuroscope-iip"
 IIP_TIMEOUT = float(os.environ.get("NEUROSCOPE_IIP_TIMEOUT", "15"))
 IIP_RETRIES = int(os.environ.get("NEUROSCOPE_IIP_RETRIES", "1"))
 MOUNT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
-TILE_SIZE = 512
+TILE_SIZE = 256
 ALLOWED_EXTENSIONS = {
     ".jp2": "JP2",
     ".tif": "TIFF",
@@ -1103,6 +1103,8 @@ def build_tile_pyramid(image_id: str) -> None:
             progress=100,
             message="Ready · Precomputed Deep Zoom",
             tileSize=TILE_SIZE,
+            tileWidth=TILE_SIZE,
+            tileHeight=TILE_SIZE,
             tileFormat="jpg",
             maxLevel=max_level,
             tileBackend="dzi",

@@ -3621,10 +3621,17 @@ async function triggerPrecompute() {
         clearInterval(precomputePollTimer);
         precomputePollTimer = null;
         precomputeInProgress = false;
-        state.image.isPrecomputed = true;
-        state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
+        try {
+          const freshMeta = await responseJson(await fetch(`/api/images/${encodeURIComponent(state.image.id)}`, { cache: "no-store" }));
+          Object.assign(state.image, freshMeta);
+          state.tileCache.clear();
+        } catch (_) {
+          state.image.isPrecomputed = true;
+          state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
+        }
         toast("⚡ Pyramid Ready", `${st.tileCount || 24000}+ tiles cached on NVMe SSD (<0.1ms latency)`);
         updateInspector();
+        scheduleRender();
       } else if (st.status === "error") {
         clearInterval(precomputePollTimer);
         precomputePollTimer = null;
