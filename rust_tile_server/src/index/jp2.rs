@@ -115,6 +115,25 @@ impl<'a> Jp2Parser<'a> {
 
             let lvl_tiles_x = (level_w + lvl_tile_w - 1) / lvl_tile_w;
             let lvl_tiles_y = (level_h + lvl_tile_h - 1) / lvl_tile_h;
+            let total_lvl_tiles = (lvl_tiles_x * lvl_tiles_y) as usize;
+
+            let is_single_tile = cs_info.tile_parts.len() <= 1;
+            let level_tiles = if is_single_tile {
+                let loc = cs_info
+                    .tile_parts
+                    .first()
+                    .map(|tp| TileLocation {
+                        offset: tp.offset,
+                        length: tp.length,
+                    })
+                    .unwrap_or(TileLocation {
+                        offset: cs_offset as u64,
+                        length: cs_len as u64,
+                    });
+                vec![Some(loc); total_lvl_tiles]
+            } else {
+                tile_locations.clone()
+            };
 
             levels.push(PyramidLevel {
                 level_index: r,
@@ -124,7 +143,7 @@ impl<'a> Jp2Parser<'a> {
                 tile_height: lvl_tile_h,
                 tiles_x: lvl_tiles_x,
                 tiles_y: lvl_tiles_y,
-                tiles: tile_locations.clone(),
+                tiles: level_tiles,
             });
         }
 
@@ -250,10 +269,11 @@ impl<'a> Jp2Parser<'a> {
                     }
                 }
                 MARKER_COD => {
-                    // COD marker: Scod (1 byte), SGcod (4 bytes)
-                    // SGcod byte 1 is decomposition levels
+                    // COD marker: Scod (1 byte), SGcod (4 bytes: ProgOrder 1B, NumLayers 2B, MCT 1B)
+                    // SPcod (5 bytes: Decomposition levels 1B, Codeblock W 1B, Codeblock H 1B, Mode 1B, Transform 1B)
+                    // Number of decomposition levels is at offset: 1 (Scod) + 4 (SGcod) = byte 5
                     if payload.len() >= 6 {
-                        info.decomposition_levels = payload[2];
+                        info.decomposition_levels = payload[5];
                     }
                 }
                 MARKER_SOT => {
@@ -276,13 +296,18 @@ impl<'a> Jp2Parser<'a> {
             pos += marker_len;
         }
 
-        // Fallbacks if tile dimensions are unset (non-tiled image)
-        if info.tile_width == 0 {
-            info.tile_width = info.width;
+        // Fallbacks if tile dimensions are unset or image is single-tile
+        if info.tile_width == 0 || info.tile_width >= info.width {
+            info.tile_width = 256;
         }
-        if info.tile_height == 0 {
-            info.tile_height = info.height;
+        if info.tile_height == 0 || info.tile_height >= info.height {
+            info.tile_height = 256;
         }
+
+        // IIP and Deep Zoom image viewers require pyramid reduction until overview fits in 256px
+        let max_dim = info.width.max(info.height);
+        let pyramid_levels = (max_dim as f64 / 256.0).log2().ceil() as u8;
+        info.decomposition_levels = info.decomposition_levels.max(pyramid_levels.clamp(1, 12));
         if info.bits_per_sample == 0 {
             info.bits_per_sample = 8;
         }

@@ -65,7 +65,9 @@ async fn get_or_register_dataset(
     state: &Arc<AppState>,
     path_str: &str,
 ) -> Result<Arc<MmapDataset>, TileError> {
-    let path = PathBuf::from(path_str);
+    let raw_path = PathBuf::from(path_str);
+    // Resolve symlink or canonicalize path if available
+    let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
     let dataset_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -76,10 +78,11 @@ async fn get_or_register_dataset(
         return Ok(dataset);
     }
 
-    // Dataset not in registry; attempt lazy load from filesystem
+    // Dataset not in registry; attempt load from filesystem
     if !path.exists() {
         return Err(TileError::DatasetNotFound(format!(
-            "File does not exist: {path_str}"
+            "File does not exist: {}",
+            path.display()
         )));
     }
 
