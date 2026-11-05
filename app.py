@@ -2798,7 +2798,7 @@ def get_tile(
         )
 
     if metadata.get("tileBackend") == "iip":
-        if metadata.get("status") != "ready":
+        if metadata.get("status") not in {"ready", "processing", "queued"}:
             raise HTTPException(status_code=409, detail="Image tiles are not ready")
         if match.group(3).lower() not in {"jpg", "jpeg"}:
             raise HTTPException(status_code=400, detail="On-demand tiles use JPEG format")

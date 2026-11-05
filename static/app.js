@@ -2814,8 +2814,9 @@ let loadingHideTimer = null;
 function updateLoadingBadge() {
   if (!els.viewportLoadingChip) return;
 
-  // 1. If precompute is currently in progress, precompute progress takes precedence
-  if (precomputeInProgress) {
+  // 1. If any precompute job is in progress, job progress takes precedence
+  if (typeof precomputeJobs !== "undefined" && precomputeJobs.size > 0) {
+    updateViewportLoadingBadgeForJobs();
     return;
   }
 
@@ -3230,8 +3231,14 @@ function addIndexedJsonLayer(metadata, notify = true) {
 }
 
 function layerTypeLabel(layer) {
-  if (layer.kind === "base") return `${state.image?.format || "JP2"} · Base image`;
-  if (layer.kind === "image_overlay") return `${layer.modality || "Modality"} Overlay · ${layer.imageMetadata?.format || "JP2"}`;
+  if (layer.kind === "base") {
+    const isPre = state.image?.isPrecomputed;
+    return `${state.image?.format || "JP2"} · Base image${isPre ? " · ⚡ NVMe" : ""}`;
+  }
+  if (layer.kind === "image_overlay") {
+    const isPre = layer.imageMetadata?.isPrecomputed;
+    return `${layer.modality || "Modality"} Overlay · ${layer.imageMetadata?.format || "JP2"}${isPre ? " · ⚡ NVMe" : ""}`;
+  }
   if (layer.kind === "swc") return `SWC skeleton · ${formatNumber(layer.nodes.length)} nodes`;
   if (layer.indexed) return `Indexed GeoJSON · ${formatNumber(layer.featureCount)} features`;
   return `Spatial JSON · ${formatNumber(layer.featureCount)} features`;
@@ -3547,8 +3554,11 @@ function updateInspector() {
     ["Modality", layer.modality || "Image Overlay"],
     ["Filename", layer.filename || layer.name],
     ["Dimensions", `${formatNumber(layer.imageMetadata?.width || 0)} × ${formatNumber(layer.imageMetadata?.height || 0)}`],
+    ["Channels", `${layer.imageMetadata?.bands || 3} · ${layer.imageMetadata?.pixelFormat || "uchar"}`],
     ["Format", layer.imageMetadata?.format || "JP2"],
-    ["Tile grid", `${layer.imageMetadata?.tileWidth || 256} × ${layer.imageMetadata?.tileHeight || 256}px`],
+    ["Source size", formatBytes(layer.imageMetadata?.fileSize || 0)],
+    ["Tile pyramid", `${layer.imageMetadata?.maxLevel ? layer.imageMetadata.maxLevel + 1 : 9} levels · ${layer.imageMetadata?.tileSize || 256}px`],
+    ["Decoder", layer.imageMetadata?.decoder || (layer.imageMetadata?.isPrecomputed ? "⚡ Precomputed (0.05ms local NVMe)" : "IIPImage / Kakadu (iipsrv)")],
   ] : layer.kind === "swc" ? [
     ["Nodes", formatNumber(layer.nodes.length)],
     ["Roots", formatNumber(layer.roots)],
@@ -3584,20 +3594,75 @@ function updateInspector() {
   updatePrecomputeUi();
 }
 
-let precomputePollTimer = null;
-let precomputeInProgress = false;
+// Multi-layer precompute job tracker: imageId -> Job
+const precomputeJobs = new Map();
+
+function getLayerImage(layer) {
+  if (!layer) return null;
+  if (layer.kind === "base") return state.image;
+  if (layer.kind === "image_overlay" && layer.imageMetadata) return layer.imageMetadata;
+  return null;
+}
+
+function updateViewportLoadingBadgeForJobs(justFinished = false, finishedModality = "", finishedTiles = 0) {
+  if (!els.viewportLoadingChip) return;
+
+  if (justFinished) {
+    els.viewportLoadingChip.classList.remove("hidden");
+    els.viewportLoadingChip.classList.add("is-ready");
+    if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.add("hidden");
+    if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.add("hidden");
+    if (els.viewportLoadingLabel) {
+      els.viewportLoadingLabel.textContent = `⚡ [${finishedModality}] Pyramid Ready · ${(finishedTiles || 24000).toLocaleString()} tiles`;
+    }
+    setTimeout(() => {
+      if (precomputeJobs.size === 0) {
+        els.viewportLoadingChip.classList.add("hidden");
+        els.viewportLoadingChip.classList.remove("is-ready");
+      } else {
+        updateViewportLoadingBadgeForJobs();
+      }
+    }, 2500);
+    return;
+  }
+
+  if (precomputeJobs.size === 0) {
+    return;
+  }
+
+  const curLayer = selectedLayer();
+  const curTarget = getLayerImage(curLayer);
+  const activeJob = (curTarget && precomputeJobs.get(curTarget.id)) || Array.from(precomputeJobs.values())[0];
+
+  if (!activeJob) return;
+
+  els.viewportLoadingChip.classList.remove("hidden", "is-ready");
+  if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.remove("hidden");
+  if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.remove("hidden");
+  const modTag = activeJob.modality ? `[${activeJob.modality}] ` : "";
+  const cleanMsg = (activeJob.message || `Generating pyramid (${activeJob.progress}%)`).replace(/^⚡\s*/, "");
+  if (els.viewportLoadingLabel) {
+    els.viewportLoadingLabel.textContent = `⚡ ${modTag}${cleanMsg}`;
+  }
+  if (els.viewportLoadingProgressFill) {
+    els.viewportLoadingProgressFill.style.width = `${activeJob.progress}%`;
+  }
+}
 
 function updatePrecomputeUi() {
   if (!els.precomputeContainer) return;
   const layer = selectedLayer();
-  if (!layer || layer.kind !== "base" || !state.image) {
+  const targetImage = getLayerImage(layer);
+
+  if (!layer || !targetImage) {
     els.precomputeContainer.classList.add("hidden");
     els.precomputeContainer.innerHTML = "";
     return;
   }
 
   els.precomputeContainer.classList.remove("hidden");
-  const isPrecomputed = !!state.image.isPrecomputed;
+  const isPrecomputed = !!targetImage.isPrecomputed;
+  const modality = layer.modality || (layer.kind === "base" ? "Base" : "Image");
 
   if (isPrecomputed) {
     els.precomputeContainer.innerHTML = `
@@ -3609,131 +3674,126 @@ function updatePrecomputeUi() {
     return;
   }
 
-  if (precomputeInProgress) {
+  const job = precomputeJobs.get(targetImage.id);
+  if (job) {
+    const prog = job.progress || 15;
+    const msg = job.message || `Generating pyramid (${prog}%)`;
+    els.precomputeContainer.innerHTML = `
+      <div class="precompute-progress">
+        <div class="precompute-progress-header">
+          <span id="precompute-step-text">${escapeHtml(msg.startsWith("⚡") ? msg : `⚡ ${msg}`)}</span>
+          <span id="precompute-pct-display">${prog}%</span>
+        </div>
+        <div class="precompute-progress-bar-bg">
+          <div class="precompute-progress-bar-fill" id="precompute-bar-fill" style="width: ${prog}%;"></div>
+        </div>
+      </div>
+    `;
     return;
   }
 
   els.precomputeContainer.innerHTML = `
-    <button class="precompute-btn" id="btn-precompute-pyramid" title="Precompute tiles to local NVMe SSD for sub-millisecond zoom">
-      <span>⚡ Precompute for Instant Zoom (0.05ms)</span>
+    <button class="precompute-btn" id="btn-precompute-pyramid" title="Precompute ${escapeHtml(modality)} tiles to local NVMe SSD for sub-millisecond zoom">
+      <span>⚡ Precompute ${escapeHtml(modality)} for Instant Zoom (0.05ms)</span>
     </button>
   `;
 
   const btn = $("#btn-precompute-pyramid", els.precomputeContainer);
   if (btn) {
-    btn.addEventListener("click", () => triggerPrecompute());
+    btn.addEventListener("click", () => triggerPrecomputeForLayer(layer));
   }
 }
 
-async function triggerPrecompute() {
-  if (!state.image || precomputeInProgress) return;
-  precomputeInProgress = true;
-  toast("⚡ Precomputing Pyramid", "Decompressing with Kakadu (20 threads) to NVMe SSD...");
+async function triggerPrecomputeForLayer(layer) {
+  const targetImage = getLayerImage(layer);
+  if (!targetImage?.id || precomputeJobs.has(targetImage.id)) return;
 
-  els.precomputeContainer.innerHTML = `
-    <div class="precompute-progress">
-      <div class="precompute-progress-header">
-        <span id="precompute-step-text">⚡ Decompressing JP2 via Kakadu...</span>
-        <span id="precompute-pct-display">15%</span>
-      </div>
-      <div class="precompute-progress-bar-bg">
-        <div class="precompute-progress-bar-fill" id="precompute-bar-fill" style="width: 15%;"></div>
-      </div>
-    </div>
-  `;
+  const modality = layer.modality || (layer.kind === "base" ? "Base" : "Image");
+  toast(`⚡ Precomputing ${modality}`, "Decompressing with Kakadu (20 threads) to NVMe SSD...");
 
-  // Immediately display the floating viewport loading chip
-  if (els.viewportLoadingChip) {
-    els.viewportLoadingChip.classList.remove("hidden", "is-ready");
-    if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.remove("hidden");
-    if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.remove("hidden");
-    if (els.viewportLoadingLabel) els.viewportLoadingLabel.textContent = "⚡ Decompressing JP2 (20 threads)...";
-    if (els.viewportLoadingProgressFill) els.viewportLoadingProgressFill.style.width = "15%";
-  }
+  const job = {
+    imageId: targetImage.id,
+    modality,
+    layerId: layer.id,
+    progress: 15,
+    message: "Decompressing JP2 via Kakadu...",
+    tileCount: 0,
+    expectedTiles: 0,
+    timer: null,
+  };
+  precomputeJobs.set(targetImage.id, job);
+
+  updateViewportLoadingBadgeForJobs();
+  updatePrecomputeUi();
 
   try {
-    const res = await fetch(`/api/images/${state.image.id}/precompute`, { method: "POST" });
+    const res = await fetch(`/api/images/${encodeURIComponent(targetImage.id)}/precompute`, { method: "POST" });
     const data = await res.json();
     if (data.isPrecomputed) {
-      state.image.isPrecomputed = true;
-      state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
-      precomputeInProgress = false;
-      if (els.viewportLoadingChip) els.viewportLoadingChip.classList.add("hidden");
+      targetImage.isPrecomputed = true;
+      targetImage.decoder = "⚡ Precomputed (0.05ms local NVMe)";
+      precomputeJobs.delete(targetImage.id);
+      updateViewportLoadingBadgeForJobs();
+      renderLayerList();
       updateInspector();
       return;
     }
   } catch (err) {
-    toast("Precompute error", err.message);
-    precomputeInProgress = false;
-    if (els.viewportLoadingChip) els.viewportLoadingChip.classList.add("hidden");
+    toast(`Precompute error (${modality})`, err.message);
+    precomputeJobs.delete(targetImage.id);
+    updateViewportLoadingBadgeForJobs();
     updateInspector();
     return;
   }
 
-  if (precomputePollTimer) clearInterval(precomputePollTimer);
-  precomputePollTimer = setInterval(async () => {
+  job.timer = setInterval(async () => {
     try {
-      const res = await fetch(`/api/images/${state.image.id}/precompute-status`);
+      const res = await fetch(`/api/images/${encodeURIComponent(targetImage.id)}/precompute-status`);
       const st = await res.json();
-      const pctDisplay = $("#precompute-pct-display");
-      const barFill = $("#precompute-bar-fill");
-      const stepText = $("#precompute-step-text");
+      job.progress = Math.max(5, Math.min(98, st.progress || 10));
+      job.message = st.message || `Generating pyramid (${job.progress}%)`;
+      job.tileCount = st.tileCount || 0;
+      job.expectedTiles = st.expectedTiles || 0;
 
       if (st.isPrecomputed || st.status === "ready") {
-        clearInterval(precomputePollTimer);
-        precomputePollTimer = null;
-        precomputeInProgress = false;
+        clearInterval(job.timer);
+        precomputeJobs.delete(targetImage.id);
+
         try {
-          const freshMeta = await responseJson(await fetch(`/api/images/${encodeURIComponent(state.image.id)}`, { cache: "no-store" }));
-          Object.assign(state.image, freshMeta);
-          state.tileCache.clear();
-        } catch (_) {
-          state.image.isPrecomputed = true;
-          state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
-        }
-        if (els.viewportLoadingChip) {
-          els.viewportLoadingChip.classList.add("is-ready");
-          if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.add("hidden");
-          if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.add("hidden");
-          if (els.viewportLoadingLabel) {
-            els.viewportLoadingLabel.textContent = `⚡ Pyramid Ready · ${(st.tileCount || 24000).toLocaleString()} tiles (0.05ms local NVMe)`;
+          const freshMeta = await responseJson(await fetch(`/api/images/${encodeURIComponent(targetImage.id)}`, { cache: "no-store" }));
+          Object.assign(targetImage, freshMeta);
+          if (layer.kind === "base" && state.image) {
+            Object.assign(state.image, freshMeta);
           }
-          setTimeout(() => {
-            els.viewportLoadingChip.classList.add("hidden");
-            els.viewportLoadingChip.classList.remove("is-ready");
-          }, 2500);
+          for (const key of Array.from(state.tileCache.keys())) {
+            if (key.startsWith(`${targetImage.id}:`)) {
+              state.tileCache.delete(key);
+            }
+          }
+        } catch (_) {
+          targetImage.isPrecomputed = true;
+          targetImage.decoder = "⚡ Precomputed (0.05ms local NVMe)";
         }
-        toast("⚡ Pyramid Ready", `${(st.tileCount || 24000).toLocaleString()}+ tiles cached on NVMe SSD (<0.1ms latency)`);
+
+        toast(`⚡ ${modality} Pyramid Ready`, `${(st.tileCount || 24000).toLocaleString()}+ tiles cached on NVMe SSD (<0.1ms latency)`);
+        updateViewportLoadingBadgeForJobs(true, modality, st.tileCount);
+        renderLayerList();
         updateInspector();
         scheduleRender();
       } else if (st.status === "error") {
-        clearInterval(precomputePollTimer);
-        precomputePollTimer = null;
-        precomputeInProgress = false;
-        if (els.viewportLoadingChip) els.viewportLoadingChip.classList.add("hidden");
-        toast("Precompute failed", st.message || "Error");
+        clearInterval(job.timer);
+        precomputeJobs.delete(targetImage.id);
+        toast(`Precompute failed (${modality})`, st.message || "Error");
+        updateViewportLoadingBadgeForJobs();
         updateInspector();
       } else {
-        const prog = Math.max(5, Math.min(98, st.progress || 10));
-        const msg = st.message || `Generating pyramid (${prog}%)`;
-        if (pctDisplay) pctDisplay.textContent = `${prog}%`;
-        if (barFill) barFill.style.width = `${prog}%`;
-        if (stepText) stepText.textContent = msg.startsWith("⚡") ? msg : `⚡ ${msg}`;
-
-        // Also update the floating viewport loading chip
-        if (els.viewportLoadingChip) {
-          els.viewportLoadingChip.classList.remove("hidden", "is-ready");
-          if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.remove("hidden");
-          if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.remove("hidden");
-          if (els.viewportLoadingLabel) {
-            els.viewportLoadingLabel.textContent = msg.startsWith("⚡") ? msg : `⚡ ${msg}`;
-          }
-          if (els.viewportLoadingProgressFill) {
-            els.viewportLoadingProgressFill.style.width = `${prog}%`;
-          }
+        updateViewportLoadingBadgeForJobs();
+        const cur = selectedLayer();
+        if (cur && getLayerImage(cur)?.id === targetImage.id) {
+          updatePrecomputeUi();
         }
       }
-    } catch (err) {
+    } catch {
       // Ignore transient errors
     }
   }, 1000);
