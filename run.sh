@@ -20,11 +20,7 @@ SERVER_HOST="${NEUROSCOPE_HOST:-0.0.0.0}"
 SERVER_PORT="${NEUROSCOPE_PORT:-8088}"
 export NEUROSCOPE_MOUNT_ROOTS="${NEUROSCOPE_MOUNT_ROOTS:-mnt:/mnt}"
 
-if [[ "${NEUROSCOPE_TILE_BACKEND:-}" == "rust" ]]; then
-  export NEUROSCOPE_IIP_URL="http://127.0.0.1:8089/neuroscope-iip"
-elif [[ "${NEUROSCOPE_TILE_BACKEND:-}" == "iipsrv" || -z "${NEUROSCOPE_IIP_URL:-}" ]]; then
-  export NEUROSCOPE_IIP_URL="http://127.0.0.1/neuroscope-iip"
-fi
+export NEUROSCOPE_IIP_URL="${NEUROSCOPE_IIP_URL:-http://127.0.0.1/neuroscope-iip}"
 COMMAND="${1:-start}"
 
 if [[ ! "$SERVER_PORT" =~ ^[0-9]+$ ]] || (( SERVER_PORT < 1 || SERVER_PORT > 65535 )); then

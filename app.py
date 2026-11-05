@@ -620,7 +620,7 @@ def public_metadata(metadata: dict) -> dict:
             result["tileBackend"] = "dzi"
             result["decoder"] = "⚡ Precomputed (0.05ms local NVMe)"
         elif result.get("tileBackend") == "iip":
-            result["decoder"] = "IIPImage / Rust (OpenJPEG)" if ":8089" in IIP_URL else "IIPImage / Kakadu (iipsrv)"
+            result["decoder"] = "IIPImage / Kakadu (iipsrv)"
 
     return result
 
@@ -753,7 +753,7 @@ def iip_ready_fields(
         "displayWindows": windows,
         "displayWindowSource": window_source,
         "tileBackend": "iip",
-        "decoder": "IIPImage / Rust (OpenJPEG)" if ":8089" in IIP_URL else "IIPImage / Kakadu (iipsrv)",
+        "decoder": "IIPImage / Kakadu (iipsrv)",
         "readyAt": utc_now(),
     }
 
