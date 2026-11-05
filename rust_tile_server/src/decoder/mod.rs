@@ -4,6 +4,7 @@ pub mod tiff_decoder;
 use crate::error::TileError;
 use crate::index::{CompressionType, TileLocation};
 use crate::simd::normalize_16bit_to_8bit;
+use image::ImageEncoder;
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use std::io::Cursor;
 
@@ -105,7 +106,7 @@ pub fn process_tile_pipeline(
         OutputFormat::Jpeg => {
             let mut encoded_jpeg = Vec::with_capacity(32 * 1024);
             let color_type = match decoded.channels {
-                1 => JpegColorType::L8,
+                1 => JpegColorType::Luma,
                 3 => JpegColorType::Rgb,
                 4 => JpegColorType::Rgba,
                 other => {
@@ -130,9 +131,9 @@ pub fn process_tile_pipeline(
         OutputFormat::Png => {
             let mut encoded_png = Vec::with_capacity(48 * 1024);
             let color_type = match decoded.channels {
-                1 => image::ColorType::L8,
-                3 => image::ColorType::Rgb8,
-                4 => image::ColorType::Rgba8,
+                1 => image::ExtendedColorType::L8,
+                3 => image::ExtendedColorType::Rgb8,
+                4 => image::ExtendedColorType::Rgba8,
                 other => {
                     return Err(TileError::EncodeError(format!(
                         "Unsupported channel count {other} for PNG encoder"
@@ -140,12 +141,14 @@ pub fn process_tile_pipeline(
                 }
             };
 
-            image::codecs::png::PngEncoder::new(&mut Cursor::new(&mut encoded_png))
-                .encode(
+            let mut cursor = Cursor::new(&mut encoded_png);
+            let encoder = image::codecs::png::PngEncoder::new(&mut cursor);
+            encoder
+                .write_image(
                     &normalized_8bit,
                     decoded.width,
                     decoded.height,
-                    color_type.into(),
+                    color_type,
                 )
                 .map_err(|e| TileError::EncodeError(e.to_string()))?;
 

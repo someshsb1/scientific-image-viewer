@@ -40,7 +40,6 @@ pub async fn iip_handler(
 
     // Locate or register dataset on-the-fly by filepath
     let dataset = get_or_register_dataset(&state, fif).await?;
-    let pyramid = &dataset.pyramid;
 
     // Check if this is a metadata request (OBJ commands present)
     if params.keys().any(|k| k.starts_with("OBJ")) {
@@ -258,14 +257,15 @@ fn build_iip_response(bytes_arc: Arc<Vec<u8>>, is_cache_hit: bool) -> Response {
         HeaderValue::from_static("public, max-age=604800, immutable"),
     );
     headers.insert(
-        HeaderValue::from_static("x-cache-status"),
+        header::HeaderName::from_static("x-cache-status"),
         HeaderValue::from_static(if is_cache_hit { "HIT" } else { "MISS" }),
     );
     headers.insert(
-        HeaderValue::from_static("x-content-type-options"),
+        header::HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
 
     let body = Body::from(Bytes::copy_from_slice(&bytes_arc));
     (StatusCode::OK, headers, body).into_response()
 }
+

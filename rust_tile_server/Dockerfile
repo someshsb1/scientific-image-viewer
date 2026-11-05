@@ -1,5 +1,5 @@
 # Multi-stage build for ultra-minimal, high-performance production binary
-FROM rust:1.80-bullseye AS builder
+FROM rust:latest AS builder
 
 WORKDIR /usr/src/rust_tile_server
 
@@ -16,10 +16,10 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && r
 
 # Copy real source code and build optimized release binary
 COPY src ./src
-RUN touch src/main.rs && RUSTFLAGS="-C target-cpu=native" cargo build --release
+RUN touch src/main.rs && cargo build --release
 
 # Production runtime stage
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 WORKDIR /app
 
@@ -38,4 +38,3 @@ ENV TILE_SERVER_CACHE_MB=4096
 EXPOSE 8088
 
 ENTRYPOINT ["/usr/local/bin/rust_tile_server"]
-

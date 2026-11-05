@@ -131,11 +131,11 @@ fn build_tile_response(
         HeaderValue::from_static("public, max-age=86400, stale-while-revalidate=3600"),
     );
     headers.insert(
-        HeaderValue::from_static("x-cache"),
+        header::HeaderName::from_static("x-cache"),
         HeaderValue::from_static(if is_cache_hit { "HIT" } else { "MISS" }),
     );
     headers.insert(
-        HeaderValue::from_static("x-tile-server"),
+        header::HeaderName::from_static("x-tile-server"),
         HeaderValue::from_static("rust-axum-zero-copy"),
     );
 
