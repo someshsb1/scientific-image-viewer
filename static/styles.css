@@ -3507,3 +3507,87 @@ dialog::backdrop {
   font-weight: 700;
 }
 
+/* Precomputation UI Controls */
+.precompute-container {
+  margin-top: 10px;
+}
+
+.precompute-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 12px;
+  background: rgba(85, 226, 214, 0.12);
+  border: 1px solid rgba(85, 226, 214, 0.45);
+  color: #c9f7f3;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.precompute-btn:hover {
+  background: rgba(85, 226, 214, 0.28);
+  border-color: #55e2d6;
+  color: #ffffff;
+  box-shadow: 0 0 12px rgba(85, 226, 214, 0.25);
+}
+
+.precompute-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(72, 199, 142, 0.14);
+  border: 1px solid rgba(72, 199, 142, 0.4);
+  border-radius: 6px;
+  color: #72f3ba;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.precompute-badge-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #48c78e;
+  box-shadow: 0 0 6px #48c78e;
+}
+
+.precompute-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  background: #111a20;
+  border: 1px solid #233441;
+  border-radius: 6px;
+}
+
+.precompute-progress-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 600;
+  color: #89a5b3;
+}
+
+.precompute-progress-bar-bg {
+  width: 100%;
+  height: 6px;
+  background: #090e13;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.precompute-progress-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #55e2d6, #3b82f6);
+  border-radius: 3px;
+  transition: width 200ms ease;
+}
+
+

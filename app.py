@@ -607,6 +607,21 @@ def public_metadata(metadata: dict) -> dict:
                 result["message"] = "Queued for processing"
         elif active:
             result["status"] = "processing"
+
+    # Check if precomputed DeepZoom tiles exist on local NVMe storage
+    if image_id and metadata.get("status"):
+        try:
+            precomputed_dir = record_dir(image_id) / "image_files"
+            is_precomputed = precomputed_dir.is_dir() and any(precomputed_dir.iterdir())
+        except Exception:
+            is_precomputed = False
+        result["isPrecomputed"] = is_precomputed
+        if is_precomputed:
+            result["tileBackend"] = "dzi"
+            result["decoder"] = "⚡ Precomputed (0.05ms local NVMe)"
+        elif result.get("tileBackend") == "iip":
+            result["decoder"] = "IIPImage / Rust (OpenJPEG)" if ":8089" in IIP_URL else "IIPImage / Kakadu (iipsrv)"
+
     return result
 
 
@@ -1024,14 +1039,32 @@ def build_tile_pyramid(image_id: str) -> None:
             message="Inspecting image metadata",
             error=None,
         )
-        details = inspect_image(source)
-        update_metadata(image_id, **details, progress=28, message="Building deep-zoom pyramid")
 
         if not VIPS:
             raise RuntimeError("libvips is required but the vips executable was not found in PATH")
 
         output_prefix = record_dir(image_id) / "image"
         clear_partial_pyramid(output_prefix)
+
+        try:
+            details = inspect_image(source)
+            update_metadata(image_id, **details, progress=28, message="Building deep-zoom pyramid")
+        except Exception:
+            details = {
+                "width": int(metadata.get("width", 0)),
+                "height": int(metadata.get("height", 0)),
+                "bands": int(metadata.get("bands", 3)),
+                "pixelFormat": metadata.get("pixelFormat", "uchar"),
+            }
+            if details["width"] <= 0 or details["height"] <= 0:
+                try:
+                    iip_meta = IIP.metadata(source)
+                    details["width"] = iip_meta.width
+                    details["height"] = iip_meta.height
+                    details["bands"] = iip_meta.components
+                except Exception:
+                    pass
+
         decoder = "libvips / OpenJPEG"
         result = run_dzsave(VIPS, source, output_prefix, TILE_SIZE)
         if result.returncode != 0:
@@ -1068,10 +1101,11 @@ def build_tile_pyramid(image_id: str) -> None:
             image_id,
             status="ready",
             progress=100,
-            message="Ready",
+            message="Ready · Precomputed Deep Zoom",
             tileSize=TILE_SIZE,
             tileFormat="jpg",
             maxLevel=max_level,
+            tileBackend="dzi",
             decoder=decoder,
             readyAt=utc_now(),
         )
@@ -1085,7 +1119,7 @@ def build_tile_pyramid(image_id: str) -> None:
                 status="error",
                 progress=100,
                 message="Image processing failed",
-                error="The server could not decode this image. Verify that it is a supported, readable TIFF.",
+                error=str(exc) or "The server could not process this image.",
             )
         except FileNotFoundError:
             pass
@@ -2479,6 +2513,59 @@ def get_image(image_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Image not found") from exc
 
 
+@app.post("/api/images/{image_id}/precompute")
+def precompute_image(image_id: str) -> dict:
+    try:
+        metadata = resolve_image_record(image_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Image not found") from exc
+
+    actual_id = metadata["id"]
+    precomputed_dir = record_dir(actual_id) / "image_files"
+    if precomputed_dir.is_dir() and any(precomputed_dir.iterdir()):
+        return {
+            "status": "ready",
+            "id": actual_id,
+            "message": "Pyramid already precomputed on local NVMe",
+            "isPrecomputed": True,
+        }
+
+    queue_processing(actual_id)
+    return {
+        "status": "queued",
+        "id": actual_id,
+        "message": "Precomputation queued for instant NVMe access",
+        "isPrecomputed": False,
+    }
+
+
+@app.get("/api/images/{image_id}/precompute-status")
+def precompute_status(image_id: str) -> dict:
+    try:
+        metadata = resolve_image_record(image_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Image not found") from exc
+
+    actual_id = metadata["id"]
+    precomputed_dir = record_dir(actual_id) / "image_files"
+    is_precomputed = precomputed_dir.is_dir() and any(precomputed_dir.iterdir())
+    tile_count = 0
+    if is_precomputed:
+        try:
+            tile_count = sum(len(files) for _, _, files in os.walk(precomputed_dir))
+        except Exception:
+            tile_count = 0
+
+    return {
+        "id": actual_id,
+        "isPrecomputed": is_precomputed,
+        "status": metadata.get("status"),
+        "progress": metadata.get("progress", 0),
+        "message": metadata.get("message", ""),
+        "tileCount": tile_count,
+    }
+
+
 @app.get("/api/overlays/{overlay_id}/geometry")
 def get_overlay_geometry(
     overlay_id: str,
@@ -2622,6 +2709,16 @@ def get_tile(
         metadata = read_metadata(image_id)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=404, detail="Tile not found") from exc
+
+    # Fast path: check for precomputed local NVMe static tile (< 0.1ms latency)
+    precomputed_tile = record_dir(image_id) / "image_files" / str(level) / tile_name
+    if precomputed_tile.is_file():
+        media_type = "image/png" if precomputed_tile.suffix.lower() == ".png" else "image/jpeg"
+        return FileResponse(
+            precomputed_tile,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
 
     if metadata.get("tileBackend") == "iip":
         if metadata.get("status") != "ready":

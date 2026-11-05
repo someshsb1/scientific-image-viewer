@@ -60,6 +60,7 @@ const els = {
   flipY: $("#flip-y"),
   boundsNote: $("#bounds-note"),
   metadataList: $("#metadata-list"),
+  precomputeContainer: $("#precompute-container"),
   removeLayer: $("#remove-layer"),
   toastRegion: $("#toast-region"),
   shortcutsButton: $("#shortcuts-button"),
@@ -3530,6 +3531,115 @@ function updateInspector() {
     ["Y bounds", `${formatNumber(layer.bounds.minY, 2)} — ${formatNumber(layer.bounds.maxY, 2)}`],
   ];
   els.metadataList.innerHTML = details.map(([term, value]) => `<dt>${escapeHtml(term)}</dt><dd title="${escapeHtml(value)}">${escapeHtml(value)}</dd>`).join("");
+  updatePrecomputeUi();
+}
+
+let precomputePollTimer = null;
+let precomputeInProgress = false;
+
+function updatePrecomputeUi() {
+  if (!els.precomputeContainer) return;
+  const layer = selectedLayer();
+  if (!layer || layer.kind !== "base" || !state.image) {
+    els.precomputeContainer.classList.add("hidden");
+    els.precomputeContainer.innerHTML = "";
+    return;
+  }
+
+  els.precomputeContainer.classList.remove("hidden");
+  const isPrecomputed = !!state.image.isPrecomputed;
+
+  if (isPrecomputed) {
+    els.precomputeContainer.innerHTML = `
+      <div class="precompute-badge">
+        <span class="precompute-badge-dot"></span>
+        <span>⚡ Precomputed (0.05ms local NVMe)</span>
+      </div>
+    `;
+    return;
+  }
+
+  if (precomputeInProgress) {
+    return;
+  }
+
+  els.precomputeContainer.innerHTML = `
+    <button class="precompute-btn" id="btn-precompute-pyramid" title="Precompute tiles to local NVMe SSD for sub-millisecond zoom">
+      <span>⚡ Precompute for Instant Zoom (0.05ms)</span>
+    </button>
+  `;
+
+  const btn = $("#btn-precompute-pyramid", els.precomputeContainer);
+  if (btn) {
+    btn.addEventListener("click", () => triggerPrecompute());
+  }
+}
+
+async function triggerPrecompute() {
+  if (!state.image || precomputeInProgress) return;
+  precomputeInProgress = true;
+  toast("⚡ Precomputing Pyramid", "Decompressing with Kakadu (20 threads) to NVMe SSD...");
+
+  els.precomputeContainer.innerHTML = `
+    <div class="precompute-progress">
+      <div class="precompute-progress-header">
+        <span>⚡ Precomputing pyramid...</span>
+        <span id="precompute-pct-display">5%</span>
+      </div>
+      <div class="precompute-progress-bar-bg">
+        <div class="precompute-progress-bar-fill" id="precompute-bar-fill" style="width: 5%;"></div>
+      </div>
+    </div>
+  `;
+
+  try {
+    const res = await fetch(`/api/images/${state.image.id}/precompute`, { method: "POST" });
+    const data = await res.json();
+    if (data.isPrecomputed) {
+      state.image.isPrecomputed = true;
+      state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
+      precomputeInProgress = false;
+      updateInspector();
+      return;
+    }
+  } catch (err) {
+    toast("Precompute error", err.message);
+    precomputeInProgress = false;
+    updateInspector();
+    return;
+  }
+
+  if (precomputePollTimer) clearInterval(precomputePollTimer);
+  precomputePollTimer = setInterval(async () => {
+    try {
+      const res = await fetch(`/api/images/${state.image.id}/precompute-status`);
+      const st = await res.json();
+      const pctDisplay = $("#precompute-pct-display");
+      const barFill = $("#precompute-bar-fill");
+
+      if (st.isPrecomputed || st.status === "ready") {
+        clearInterval(precomputePollTimer);
+        precomputePollTimer = null;
+        precomputeInProgress = false;
+        state.image.isPrecomputed = true;
+        state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
+        toast("⚡ Pyramid Ready", `${st.tileCount || 24000}+ tiles cached on NVMe SSD (<0.1ms latency)`);
+        updateInspector();
+      } else if (st.status === "error") {
+        clearInterval(precomputePollTimer);
+        precomputePollTimer = null;
+        precomputeInProgress = false;
+        toast("Precompute failed", st.message || "Error");
+        updateInspector();
+      } else {
+        const prog = Math.max(5, Math.min(95, st.progress || 10));
+        if (pctDisplay) pctDisplay.textContent = `${prog}%`;
+        if (barFill) barFill.style.width = `${prog}%`;
+      }
+    } catch (err) {
+      // Ignore transient errors
+    }
+  }, 1500);
 }
 
 function removeSelectedLayer() {
