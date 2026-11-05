@@ -61,6 +61,11 @@ const els = {
   boundsNote: $("#bounds-note"),
   metadataList: $("#metadata-list"),
   precomputeContainer: $("#precompute-container"),
+  viewportLoadingChip: $("#viewport-loading-chip"),
+  viewportLoadingSpinner: $("#viewport-loading-spinner"),
+  viewportLoadingLabel: $("#viewport-loading-label"),
+  viewportLoadingProgress: $("#viewport-loading-progress"),
+  viewportLoadingProgressFill: $("#viewport-loading-progress-fill"),
   removeLayer: $("#remove-layer"),
   toastRegion: $("#toast-region"),
   shortcutsButton: $("#shortcuts-button"),
@@ -2801,6 +2806,51 @@ function updateViewportUi() {
     else if (loaded < requested) textNode.textContent = `Loading tiles ${loaded}/${requested}`;
     else textNode.textContent = `${loaded} visible tile${loaded === 1 ? "" : "s"} · cached`;
   }
+  updateLoadingBadge();
+}
+
+let loadingHideTimer = null;
+
+function updateLoadingBadge() {
+  if (!els.viewportLoadingChip) return;
+
+  // 1. If precompute is currently in progress, precompute progress takes precedence
+  if (precomputeInProgress) {
+    return;
+  }
+
+  // 2. Normal tile loading status
+  const { requested, loaded } = state.tileStats || { requested: 0, loaded: 0 };
+  if (requested > 0 && loaded < requested) {
+    if (loadingHideTimer) { clearTimeout(loadingHideTimer); loadingHideTimer = null; }
+    els.viewportLoadingChip.classList.remove("hidden", "is-ready");
+    if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.remove("hidden");
+    if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.remove("hidden");
+    const pct = Math.round((loaded / requested) * 100);
+    if (els.viewportLoadingLabel) {
+      els.viewportLoadingLabel.textContent = `Loading tiles ${loaded} / ${requested} (${pct}%)`;
+    }
+    if (els.viewportLoadingProgressFill) {
+      els.viewportLoadingProgressFill.style.width = `${pct}%`;
+    }
+  } else if (requested > 0 && loaded >= requested && !els.viewportLoadingChip.classList.contains("hidden")) {
+    if (!els.viewportLoadingChip.classList.contains("is-ready")) {
+      els.viewportLoadingChip.classList.add("is-ready");
+      if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.add("hidden");
+      if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.add("hidden");
+      if (els.viewportLoadingLabel) {
+        els.viewportLoadingLabel.textContent = `✓ ${loaded} tiles ready`;
+      }
+      if (loadingHideTimer) clearTimeout(loadingHideTimer);
+      loadingHideTimer = setTimeout(() => {
+        els.viewportLoadingChip.classList.add("hidden");
+        els.viewportLoadingChip.classList.remove("is-ready");
+        loadingHideTimer = null;
+      }, 700);
+    }
+  } else if (requested === 0) {
+    els.viewportLoadingChip.classList.add("hidden");
+  }
 }
 
 function niceScaleDistance(target) {
@@ -3583,14 +3633,23 @@ async function triggerPrecompute() {
   els.precomputeContainer.innerHTML = `
     <div class="precompute-progress">
       <div class="precompute-progress-header">
-        <span>⚡ Precomputing pyramid...</span>
-        <span id="precompute-pct-display">5%</span>
+        <span id="precompute-step-text">⚡ Decompressing JP2 via Kakadu...</span>
+        <span id="precompute-pct-display">15%</span>
       </div>
       <div class="precompute-progress-bar-bg">
-        <div class="precompute-progress-bar-fill" id="precompute-bar-fill" style="width: 5%;"></div>
+        <div class="precompute-progress-bar-fill" id="precompute-bar-fill" style="width: 15%;"></div>
       </div>
     </div>
   `;
+
+  // Immediately display the floating viewport loading chip
+  if (els.viewportLoadingChip) {
+    els.viewportLoadingChip.classList.remove("hidden", "is-ready");
+    if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.remove("hidden");
+    if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.remove("hidden");
+    if (els.viewportLoadingLabel) els.viewportLoadingLabel.textContent = "⚡ Decompressing JP2 (20 threads)...";
+    if (els.viewportLoadingProgressFill) els.viewportLoadingProgressFill.style.width = "15%";
+  }
 
   try {
     const res = await fetch(`/api/images/${state.image.id}/precompute`, { method: "POST" });
@@ -3599,12 +3658,14 @@ async function triggerPrecompute() {
       state.image.isPrecomputed = true;
       state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
       precomputeInProgress = false;
+      if (els.viewportLoadingChip) els.viewportLoadingChip.classList.add("hidden");
       updateInspector();
       return;
     }
   } catch (err) {
     toast("Precompute error", err.message);
     precomputeInProgress = false;
+    if (els.viewportLoadingChip) els.viewportLoadingChip.classList.add("hidden");
     updateInspector();
     return;
   }
@@ -3616,6 +3677,7 @@ async function triggerPrecompute() {
       const st = await res.json();
       const pctDisplay = $("#precompute-pct-display");
       const barFill = $("#precompute-bar-fill");
+      const stepText = $("#precompute-step-text");
 
       if (st.isPrecomputed || st.status === "ready") {
         clearInterval(precomputePollTimer);
@@ -3629,24 +3691,52 @@ async function triggerPrecompute() {
           state.image.isPrecomputed = true;
           state.image.decoder = "⚡ Precomputed (0.05ms local NVMe)";
         }
-        toast("⚡ Pyramid Ready", `${st.tileCount || 24000}+ tiles cached on NVMe SSD (<0.1ms latency)`);
+        if (els.viewportLoadingChip) {
+          els.viewportLoadingChip.classList.add("is-ready");
+          if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.add("hidden");
+          if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.add("hidden");
+          if (els.viewportLoadingLabel) {
+            els.viewportLoadingLabel.textContent = `⚡ Pyramid Ready · ${(st.tileCount || 24000).toLocaleString()} tiles (0.05ms local NVMe)`;
+          }
+          setTimeout(() => {
+            els.viewportLoadingChip.classList.add("hidden");
+            els.viewportLoadingChip.classList.remove("is-ready");
+          }, 2500);
+        }
+        toast("⚡ Pyramid Ready", `${(st.tileCount || 24000).toLocaleString()}+ tiles cached on NVMe SSD (<0.1ms latency)`);
         updateInspector();
         scheduleRender();
       } else if (st.status === "error") {
         clearInterval(precomputePollTimer);
         precomputePollTimer = null;
         precomputeInProgress = false;
+        if (els.viewportLoadingChip) els.viewportLoadingChip.classList.add("hidden");
         toast("Precompute failed", st.message || "Error");
         updateInspector();
       } else {
-        const prog = Math.max(5, Math.min(95, st.progress || 10));
+        const prog = Math.max(5, Math.min(98, st.progress || 10));
+        const msg = st.message || `Generating pyramid (${prog}%)`;
         if (pctDisplay) pctDisplay.textContent = `${prog}%`;
         if (barFill) barFill.style.width = `${prog}%`;
+        if (stepText) stepText.textContent = msg.startsWith("⚡") ? msg : `⚡ ${msg}`;
+
+        // Also update the floating viewport loading chip
+        if (els.viewportLoadingChip) {
+          els.viewportLoadingChip.classList.remove("hidden", "is-ready");
+          if (els.viewportLoadingSpinner) els.viewportLoadingSpinner.classList.remove("hidden");
+          if (els.viewportLoadingProgress) els.viewportLoadingProgress.classList.remove("hidden");
+          if (els.viewportLoadingLabel) {
+            els.viewportLoadingLabel.textContent = msg.startsWith("⚡") ? msg : `⚡ ${msg}`;
+          }
+          if (els.viewportLoadingProgressFill) {
+            els.viewportLoadingProgressFill.style.width = `${prog}%`;
+          }
+        }
       }
     } catch (err) {
       // Ignore transient errors
     }
-  }, 1500);
+  }, 1000);
 }
 
 function removeSelectedLayer() {

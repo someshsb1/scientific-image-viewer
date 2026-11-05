@@ -3590,4 +3590,63 @@ dialog::backdrop {
   transition: width 200ms ease;
 }
 
+/* Floating Viewport Loading Badge */
+.viewport-loading-chip {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  background: rgba(10, 18, 26, 0.94);
+  border: 1px solid rgba(85, 226, 214, 0.55);
+  border-radius: 999px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.65), 0 0 14px rgba(85, 226, 214, 0.2);
+  color: #c9f7f3;
+  font-size: 11px;
+  font-weight: 600;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.viewport-loading-chip.is-ready {
+  border-color: rgba(72, 199, 142, 0.6);
+  color: #72f3ba;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.65), 0 0 14px rgba(72, 199, 142, 0.25);
+}
+
+.viewport-loading-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(85, 226, 214, 0.25);
+  border-top-color: #55e2d6;
+  border-radius: 50%;
+  animation: vp-spin 0.6s linear infinite;
+}
+
+@keyframes vp-spin {
+  to { transform: rotate(360deg); }
+}
+
+.viewport-loading-progress {
+  width: 60px;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-left: 4px;
+}
+
+.viewport-loading-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #55e2d6, #3b82f6);
+  border-radius: 3px;
+  transition: width 200ms ease;
+}
+
+
 

@@ -1027,6 +1027,55 @@ def inspect_image(source: Path) -> dict:
     }
 
 
+def estimate_pyramid_tile_count(width: int, height: int, tile_size: int = 256) -> int:
+    total = 0
+    w, h = max(1, width), max(1, height)
+    while True:
+        cols = math.ceil(w / tile_size)
+        rows = math.ceil(h / tile_size)
+        total += cols * rows
+        if cols <= 1 and rows <= 1:
+            break
+        w = max(1, w // 2)
+        h = max(1, h // 2)
+    return max(1, total)
+
+
+def monitor_dzsave_progress(
+    image_id: str, directory: Path, expected_tiles: int, stop_event: threading.Event
+) -> None:
+    expected = max(1, expected_tiles)
+    last_reported_pct = 25
+    while not stop_event.wait(0.75):
+        try:
+            temp_dirs = [
+                p for p in directory.iterdir()
+                if p.is_dir() and (p.name.startswith("image-") or p.name == "image_files")
+            ]
+            if not temp_dirs:
+                continue
+            current = 0
+            for t_dir in temp_dirs:
+                search_root = t_dir / "image_files" if (t_dir / "image_files").is_dir() else t_dir
+                for lvl_dir in search_root.iterdir():
+                    if lvl_dir.is_dir():
+                        current += sum(1 for f in lvl_dir.iterdir() if f.name.endswith(".jpg"))
+            if current > 0:
+                fraction = min(0.96, current / expected)
+                pct = int(25 + fraction * 70)
+                if pct > last_reported_pct or current % 400 == 0:
+                    last_reported_pct = max(last_reported_pct, pct)
+                    update_metadata(
+                        image_id,
+                        progress=pct,
+                        message=f"Generating pyramid: {current:,} / {expected:,} tiles ({pct}%)",
+                        tileCount=current,
+                        expectedTiles=expected,
+                    )
+        except Exception:
+            pass
+
+
 def build_tile_pyramid(image_id: str) -> None:
     """Build one Deep Zoom pyramid without decoding the image in Python."""
     try:
@@ -1065,6 +1114,10 @@ def build_tile_pyramid(image_id: str) -> None:
                 except Exception:
                     pass
 
+        width = int(details.get("width", 0))
+        height = int(details.get("height", 0))
+        expected_tiles = estimate_pyramid_tile_count(width, height, TILE_SIZE)
+
         decoder = "libvips / OpenJPEG"
         result = run_dzsave(VIPS, source, output_prefix, TILE_SIZE)
         if result.returncode != 0:
@@ -1072,6 +1125,12 @@ def build_tile_pyramid(image_id: str) -> None:
             clear_partial_pyramid(output_prefix)
             if source.suffix.lower() != ".jp2":
                 raise RuntimeError(primary_error)
+            update_metadata(
+                image_id,
+                progress=15,
+                message="Decompressing JP2 via Kakadu (20 threads)",
+                expectedTiles=expected_tiles,
+            )
             normalized = decode_jp2_with_kakadu(
                 KDU_EXPAND,
                 KAKADU_THREADS,
@@ -1079,12 +1138,27 @@ def build_tile_pyramid(image_id: str) -> None:
                 source,
                 details,
                 lambda: update_metadata(
-                    image_id, progress=42, message="OpenJPEG compatibility issue · retrying with Kakadu"
+                    image_id, progress=20, message="Extracting high-resolution codestream (Kakadu 20 threads)"
                 ),
             )
+            update_metadata(
+                image_id,
+                progress=25,
+                message=f"Generating pyramid: 0 / {expected_tiles:,} tiles (25%)",
+                expectedTiles=expected_tiles,
+            )
+            stop_monitor = threading.Event()
+            monitor_thread = threading.Thread(
+                target=monitor_dzsave_progress,
+                args=(image_id, record_dir(image_id), expected_tiles, stop_monitor),
+                daemon=True,
+            )
+            monitor_thread.start()
             try:
                 result = run_dzsave(VIPS, normalized, output_prefix, TILE_SIZE)
             finally:
+                stop_monitor.set()
+                monitor_thread.join(timeout=1.0)
                 normalized.unlink(missing_ok=True)
             if result.returncode != 0:
                 fallback_error = (result.stderr or result.stdout or "Fallback tile generation failed").strip()
@@ -2564,7 +2638,8 @@ def precompute_status(image_id: str) -> dict:
         "status": metadata.get("status"),
         "progress": metadata.get("progress", 0),
         "message": metadata.get("message", ""),
-        "tileCount": tile_count,
+        "tileCount": tile_count if is_precomputed else metadata.get("tileCount", 0),
+        "expectedTiles": metadata.get("expectedTiles", 0),
     }
 
 
