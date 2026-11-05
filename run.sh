@@ -19,6 +19,13 @@ fi
 SERVER_HOST="${NEUROSCOPE_HOST:-0.0.0.0}"
 SERVER_PORT="${NEUROSCOPE_PORT:-8088}"
 export NEUROSCOPE_MOUNT_ROOTS="${NEUROSCOPE_MOUNT_ROOTS:-mnt:/mnt}"
+
+if [[ -z "${NEUROSCOPE_IIP_URL:-}" ]]; then
+  # Auto-detect Rust tile server on loopback port 8089 if active
+  if curl -s -f -m 0.5 http://127.0.0.1:8089/health >/dev/null 2>&1; then
+    export NEUROSCOPE_IIP_URL="http://127.0.0.1:8089/neuroscope-iip"
+  fi
+fi
 COMMAND="${1:-start}"
 
 if [[ ! "$SERVER_PORT" =~ ^[0-9]+$ ]] || (( SERVER_PORT < 1 || SERVER_PORT > 65535 )); then
