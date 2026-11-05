@@ -366,8 +366,8 @@ class FastJP2BackendTests(unittest.TestCase):
                 self.assertNotIn(str(outside), caught.exception.detail)
 
     def test_absolute_path_rejects_relative_malformed_and_unsupported_inputs(self):
-        unsupported = self.mount_root / "notes.png"
-        unsupported.write_bytes(b"png")
+        unsupported = self.mount_root / "notes.txt"
+        unsupported.write_bytes(b"text file")
         for payload in ({}, {"path": None}, {"path": 3}, {"path": "relative.jp2"}, []):
             with self.subTest(payload=payload):
                 with self.assertRaises(backend.HTTPException) as caught:

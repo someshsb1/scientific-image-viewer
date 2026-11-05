@@ -55,7 +55,14 @@ IIP_TIMEOUT = float(os.environ.get("NEUROSCOPE_IIP_TIMEOUT", "15"))
 IIP_RETRIES = int(os.environ.get("NEUROSCOPE_IIP_RETRIES", "1"))
 MOUNT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 TILE_SIZE = 512
-ALLOWED_EXTENSIONS = {".jp2": "JP2", ".tif": "TIFF", ".tiff": "TIFF"}
+ALLOWED_EXTENSIONS = {
+    ".jp2": "JP2",
+    ".tif": "TIFF",
+    ".tiff": "TIFF",
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+}
 ALLOWED_OVERLAY_EXTENSIONS = {".json": "JSON", ".swc": "SWC"}
 IMAGE_ID_RE = re.compile(r"^[a-zA-Z0-9-]{1,64}$")
 TILE_NAME_RE = re.compile(r"^(\d+)_(\d+)\.(jpg|jpeg|png)$")
@@ -1264,7 +1271,10 @@ async def lifespan(_: FastAPI):
     sweep_incomplete_overlay_records()
     recover_processing_jobs()
     yield
-    PROCESSORS.shutdown(wait=False, cancel_futures=True)
+    try:
+        PROCESSORS.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        PROCESSORS.shutdown(wait=False)
 
 
 app = FastAPI(title="NeuroScope", version="1.0.0", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -1688,7 +1698,7 @@ def register_resolved_mounted_image(mount_id: str, mounted_source: Path) -> JSON
     root = mounted_root(mount_id)
     extension = mounted_source.suffix.lower()
     if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Select a JP2, TIF, or TIFF image")
+        raise HTTPException(status_code=400, detail="Select a JP2, TIF, TIFF, PNG, or JPEG image")
     try:
         file_size = mounted_source.stat().st_size
         fingerprint = source_fingerprint(mounted_source)
@@ -2005,16 +2015,79 @@ def find_mount_companions(mount_id: str, payload: dict = Body(...)) -> dict:
     }
 
 
+def classify_series_format(filename: str) -> Optional[str]:
+    name_lower = filename.lower()
+    if "lossless" in name_lower:
+        return None
+    if name_lower.endswith(".jp2"):
+        return "lossy_jp2"
+    if name_lower.endswith((".tif", ".tiff")):
+        return "tif"
+    if name_lower.endswith(".png"):
+        return "png"
+    if name_lower.endswith((".jpg", ".jpeg")):
+        return "jpg"
+    return None
+
+
+SERIES_FORMAT_METADATA = {
+    "lossy_jp2": {"label": "Lossy JP2 (.jp2)", "order": 1},
+    "tif": {"label": "TIFF (.tif)", "order": 2},
+    "png": {"label": "PNG (.png)", "order": 3},
+    "jpg": {"label": "JPEG (.jpg)", "order": 4},
+}
+
+MODALITY_CODE_MAP = {
+    "f": "Fluoro",
+    "fluoro": "Fluoro",
+    "fluorescent": "Fluoro",
+    "my": "Myelin",
+    "myelin": "Myelin",
+    "n": "Nissl",
+    "nissl": "Nissl",
+    "he": "HE",
+    "h&e": "HE",
+}
+
+
+def parse_slice_modality_and_section(filename: str) -> tuple[Optional[str], Optional[int], Optional[str]]:
+    """Extract modality name, section number, and chamber from slice filename."""
+    m = re.search(r"[-_]([A-Za-z]+)(\d+)[-_]", filename)
+    modality = None
+    section = None
+    if m:
+        code = m.group(1).lower()
+        modality = MODALITY_CODE_MAP.get(code, m.group(1).capitalize())
+        try:
+            section = int(m.group(2))
+        except ValueError:
+            pass
+    chamber = None
+    ch_m = re.search(r"_([12])_\d+", filename)
+    if ch_m:
+        chamber = ch_m.group(1)
+    return modality, section, chamber
+
+
 def natural_slice_key(filename: str) -> tuple:
-    f_match = re.search(r"-F(\d+)-", filename, flags=re.IGNORECASE)
-    f_num = int(f_match.group(1)) if f_match else 0
+    modality, section_num, chamber = parse_slice_modality_and_section(filename)
+    if section_num is not None:
+        ch_num = int(chamber) if chamber and chamber.isdigit() else 0
+        idx_match = re.search(r"_(\d+)(?:\.|\_|$)", filename)
+        idx_num = int(idx_match.group(1)) if idx_match else 0
+        return (section_num, ch_num, modality or "", idx_num, filename)
+    f_match = re.search(r"-([A-Za-z]*)(\d+)-", filename, flags=re.IGNORECASE)
+    f_num = int(f_match.group(2)) if f_match else 0
     idx_match = re.search(r"_(\d+)(?:\.|\_|$)", filename)
     idx_num = int(idx_match.group(1)) if idx_match else 0
-    return (f_num, idx_num, filename)
+    return (f_num, 0, "", idx_num, filename)
 
 
 def extract_section_label(filename: str) -> str:
-    match = re.search(r"(F\d+)", filename, flags=re.IGNORECASE)
+    m = re.search(r"[-_]([A-Za-z]+\d+)[-_]", filename)
+    if m:
+        return m.group(1).upper()
+    match = re.search(r"([A-Za-z]+\d+)", filename, flags=re.IGNORECASE)
     if match:
         return match.group(1).upper()
     return Path(filename).stem[:8]
@@ -2025,8 +2098,13 @@ _BRAIN_SERIES_CACHE_TTL = 300.0  # 5 minutes
 
 
 @app.get("/api/mounts/{mount_id}/brain-series")
-def get_brain_series(mount_id: str, path: str = Query(..., description="Relative path to brain directory or section")) -> dict:
-    """Discover all serial slices and paired companion segmentations in a brain series."""
+def get_brain_series(
+    mount_id: str,
+    path: str = Query(..., description="Relative path to brain directory or section"),
+    format: Optional[str] = Query(None, description="Format filter: lossy_jp2, tif, png, jpg"),
+    modality: Optional[str] = Query(None, description="Optional modality filter: Nissl, Fluoro, Myelin, HE"),
+) -> dict:
+    """Discover serial slices and paired companion segmentations in a brain series."""
     root = mounted_root(mount_id)
     target = resolve_mounted_path(mount_id, path, require_directory=None)
 
@@ -2038,7 +2116,10 @@ def get_brain_series(mount_id: str, path: str = Query(..., description="Relative
     if not target_dir.is_dir():
         raise HTTPException(status_code=404, detail="Brain series directory not found")
 
-    cache_key = f"{mount_id}:{target_dir.as_posix()}"
+    format_val = format if isinstance(format, str) and format.strip() else None
+    modality_val = modality if isinstance(modality, str) and modality.strip() else None
+
+    cache_key = f"{mount_id}:{target_dir.as_posix()}:{format_val or 'auto'}:{modality_val or 'all'}"
     now = time.time()
     if cache_key in _BRAIN_SERIES_CACHE:
         cached_time, cached_val = _BRAIN_SERIES_CACHE[cache_key]
@@ -2053,41 +2134,125 @@ def get_brain_series(mount_id: str, path: str = Query(..., description="Relative
         image_dir = target_dir
     elif (target_dir / "compressed_jp2").is_dir():
         brain_name = target_dir.name
-        image_dir = target_dir / "compressed_jp2"
+        # Check if target_dir has images directly before descending
+        has_direct = any(classify_series_format(f.name) is not None for f in target_dir.iterdir() if f.is_file())
+        if not has_direct:
+            image_dir = target_dir / "compressed_jp2"
     elif (target_dir / "converted_jp2").is_dir():
         brain_name = target_dir.name
-        image_dir = target_dir / "converted_jp2"
+        has_direct = any(classify_series_format(f.name) is not None for f in target_dir.iterdir() if f.is_file())
+        if not has_direct:
+            image_dir = target_dir / "converted_jp2"
 
-    slice_entries = []
-    try:
-        with os.scandir(image_dir) as it:
-            for entry in it:
-                if entry.is_file() and not entry.name.startswith("."):
-                    name_lower = entry.name.lower()
-                    if name_lower.endswith(".jp2") or name_lower.endswith(".tif") or name_lower.endswith(".tiff"):
-                        try:
-                            slice_entries.append((entry.name, entry.path, entry.stat().st_size))
-                        except OSError:
-                            pass
-    except OSError:
-        pass
+    entries_by_format: dict[str, list[tuple[str, str, int]]] = {
+        "lossy_jp2": [],
+        "tif": [],
+        "png": [],
+        "jpg": [],
+    }
+    local_overlays: dict[str, list[dict]] = {}
 
-    if not slice_entries and image_dir != target_dir:
-        image_dir = target_dir
+    def scan_folder(folder: Path):
         try:
-            with os.scandir(image_dir) as it:
+            with os.scandir(folder) as it:
                 for entry in it:
                     if entry.is_file() and not entry.name.startswith("."):
-                        name_lower = entry.name.lower()
-                        if name_lower.endswith(".jp2") or name_lower.endswith(".tif") or name_lower.endswith(".tiff"):
+                        fmt = classify_series_format(entry.name)
+                        if fmt:
                             try:
-                                slice_entries.append((entry.name, entry.path, entry.stat().st_size))
+                                entries_by_format[fmt].append((entry.name, entry.path, entry.stat().st_size))
+                            except OSError:
+                                pass
+                        elif entry.name.lower().endswith((".json", ".swc")):
+                            try:
+                                o_stem = re.sub(r"(_lossy|_lossless|_0|_1|\.json|\.swc)$", "", entry.name, flags=re.IGNORECASE)
+                                o_stem = re.sub(r"(_lossy|_lossless)$", "", o_stem, flags=re.IGNORECASE)
+                                kind = "swc" if entry.name.lower().endswith(".swc") else "json"
+                                local_overlays.setdefault(o_stem, []).append({
+                                    "filename": entry.name,
+                                    "path": mounted_relative_path(root, Path(entry.path)),
+                                    "mountId": mount_id,
+                                    "kind": kind,
+                                    "typeLabel": "SWC Skeleton" if kind == "swc" else "Spatial JSON",
+                                    "size": entry.stat().st_size,
+                                })
                             except OSError:
                                 pass
         except OSError:
             pass
 
-    slice_entries.sort(key=lambda item: natural_slice_key(item[0]))
+    scan_folder(image_dir)
+
+    total_scanned = sum(len(v) for v in entries_by_format.values())
+    if total_scanned == 0 and image_dir != target_dir:
+        image_dir = target_dir
+        scan_folder(image_dir)
+
+    available_formats = []
+    for fmt_id, meta in sorted(SERIES_FORMAT_METADATA.items(), key=lambda x: x[1]["order"]):
+        cnt = len(entries_by_format.get(fmt_id, []))
+        if cnt > 0:
+            available_formats.append({
+                "format": fmt_id,
+                "label": meta["label"],
+                "count": cnt,
+            })
+
+    if format_val and format_val in entries_by_format and entries_by_format[format_val]:
+        selected_format = format_val
+        chosen_entries = list(entries_by_format[format_val])
+    else:
+        if len(available_formats) == 1:
+            selected_format = available_formats[0]["format"]
+            chosen_entries = list(entries_by_format[selected_format])
+        elif len(available_formats) > 1:
+            if any(f["format"] == "lossy_jp2" for f in available_formats):
+                selected_format = "lossy_jp2"
+            else:
+                selected_format = max(available_formats, key=lambda x: x["count"])["format"]
+            chosen_entries = list(entries_by_format[selected_format])
+        else:
+            selected_format = None
+            chosen_entries = []
+
+    # Map modalities and index sister modalities for cross-modality overlays
+    modality_counts: dict[str, int] = {}
+    slice_modality_info: dict[str, tuple] = {}
+    for name, abs_path, sz in chosen_entries:
+        mod_name, sec_num, chamber = parse_slice_modality_and_section(name)
+        if mod_name:
+            modality_counts[mod_name] = modality_counts.get(mod_name, 0) + 1
+        slice_modality_info[name] = (mod_name, sec_num, chamber)
+
+    available_modalities = [
+        {"name": mod_name, "count": count}
+        for mod_name, count in sorted(modality_counts.items(), key=lambda x: -x[1])
+    ]
+
+    section_modality_map: dict[tuple, dict[str, dict]] = {}
+    for name, abs_path, sz in chosen_entries:
+        mod_name, sec_num, chamber = slice_modality_info.get(name, (None, None, None))
+        if mod_name and sec_num is not None:
+            key = (sec_num, chamber)
+            rel_path = mounted_relative_path(root, Path(abs_path))
+            section_modality_map.setdefault(key, {})[mod_name] = {
+                "modality": mod_name,
+                "section": sec_num,
+                "chamber": chamber,
+                "filename": name,
+                "path": rel_path,
+                "mountId": mount_id,
+                "size": sz,
+            }
+
+    if modality_val:
+        mod_target = modality_val.strip().lower()
+        chosen_entries = [
+            e for e in chosen_entries
+            if (slice_modality_info.get(e[0], (None,))[0] or "").lower() == mod_target
+        ]
+
+    chosen_entries.sort(key=lambda item: natural_slice_key(item[0]))
 
     # Fast scan of companion overlay directories
     overlay_map: dict[str, list[dict]] = {}
@@ -2124,32 +2289,30 @@ def get_brain_series(mount_id: str, path: str = Query(..., description="Relative
                 pass
 
     slices = []
-    for name, abs_path, sz in slice_entries:
+    for name, abs_path, sz in chosen_entries:
         try:
             clean_stem = re.sub(r"(_lossy|_lossless)$", "", Path(name).stem, flags=re.IGNORECASE)
             rel_path = mounted_relative_path(root, Path(abs_path))
-            comps = overlay_map.get(clean_stem)
-            if not comps:
-                # Same directory check
-                parent_p = Path(abs_path).parent
-                comps = [
-                    {
-                        "filename": f.name,
-                        "path": mounted_relative_path(root, f),
-                        "mountId": mount_id,
-                        "kind": "swc" if f.suffix.lower() == ".swc" else "json",
-                        "typeLabel": "SWC Skeleton" if f.suffix.lower() == ".swc" else "Spatial JSON",
-                        "size": f.stat().st_size,
-                    }
-                    for f in parent_p.glob(f"{clean_stem}*")
-                    if f.is_file() and f.name != name and f.suffix.lower() in {".json", ".swc"}
+            comps = overlay_map.get(clean_stem) or local_overlays.get(clean_stem) or []
+
+            mod_name, sec_num, chamber = slice_modality_info.get(name, (None, None, None))
+            sister_modalities = []
+            if mod_name and sec_num is not None:
+                siblings = section_modality_map.get((sec_num, chamber), {})
+                sister_modalities = [
+                    sib for s_mod, sib in siblings.items() if s_mod != mod_name
                 ]
+
             slices.append({
                 "section": extract_section_label(name),
                 "filename": name,
                 "path": rel_path,
                 "mountId": mount_id,
                 "size": sz,
+                "modality": mod_name,
+                "sectionNumber": sec_num,
+                "chamber": chamber,
+                "sisterModalities": sister_modalities,
                 "companions": comps or [],
             })
         except Exception:
@@ -2161,6 +2324,9 @@ def get_brain_series(mount_id: str, path: str = Query(..., description="Relative
         "brainId": brain_name,
         "rootPath": mounted_relative_path(root, target_dir),
         "mountId": mount_id,
+        "selectedFormat": selected_format,
+        "availableFormats": available_formats,
+        "availableModalities": available_modalities,
         "sliceCount": len(slices),
         "totalOverlays": total_companions,
         "slices": slices,
@@ -2520,6 +2686,47 @@ def get_tile(
         )
     except (FileNotFoundError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=404, detail="Tile not found") from exc
+
+
+@app.post("/api/images/batch-delete")
+@app.delete("/api/images/batch-delete")
+def batch_delete_images(payload: dict = Body(...)) -> dict:
+    if not isinstance(payload, dict) or not isinstance(payload.get("image_ids"), list):
+        raise HTTPException(status_code=400, detail="A list of image_ids is required")
+
+    image_ids = payload.get("image_ids", [])
+    removed = []
+    skipped = []
+    failed = []
+
+    with JOB_LOCK:
+        for raw_id in image_ids:
+            if not isinstance(raw_id, str):
+                continue
+            image_id = raw_id.strip()
+            if not image_id or image_id.startswith("demo-"):
+                skipped.append(image_id)
+                continue
+            if image_id in ACTIVE_JOBS:
+                failed.append({"id": image_id, "reason": "This image is currently processing and cannot be removed"})
+                continue
+            try:
+                target = record_dir(image_id)
+                if not target.is_dir():
+                    skipped.append(image_id)
+                    continue
+                if image_id in QUEUED_JOBS:
+                    QUEUED_JOBS.remove(image_id)
+                    future = JOB_FUTURES.pop(image_id, None)
+                    if future is not None:
+                        future.cancel()
+                shutil.rmtree(target)
+                removed.append(image_id)
+            except Exception as exc:
+                LOGGER.warning("Could not batch-delete image %s: %s", image_id, exc)
+                failed.append({"id": image_id, "reason": str(exc)})
+
+    return {"removed": removed, "skipped": skipped, "failed": failed, "total_removed": len(removed)}
 
 
 @app.delete("/api/images/{image_id}")

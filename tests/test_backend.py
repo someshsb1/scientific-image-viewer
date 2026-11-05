@@ -329,6 +329,107 @@ class BackendTests(unittest.TestCase):
                     backend.JOB_FUTURES.clear()
                     backend.JOB_FUTURES.update(original_futures)
 
+    def test_batch_delete_images(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_root = backend.DATA_ROOT
+            backend.DATA_ROOT = Path(temp_dir)
+            try:
+                # Create two dummy image records
+                for image_id in ("batch-1", "batch-2"):
+                    directory = backend.record_dir(image_id)
+                    directory.mkdir()
+                    backend.write_metadata(image_id, {
+                        "id": image_id,
+                        "filename": f"{image_id}.jp2",
+                        "status": "ready",
+                    })
+
+                res = backend.batch_delete_images({
+                    "image_ids": ["batch-1", "batch-2", "demo-neural-section-v1", "non-existent"]
+                })
+                self.assertEqual(set(res["removed"]), {"batch-1", "batch-2"})
+                self.assertIn("demo-neural-section-v1", res["skipped"])
+                self.assertIn("non-existent", res["skipped"])
+                self.assertEqual(res["total_removed"], 2)
+                self.assertFalse(backend.record_dir("batch-1").exists())
+                self.assertFalse(backend.record_dir("batch-2").exists())
+            finally:
+                backend.DATA_ROOT = original_root
+
+
+    def test_brain_series_formats_and_lossless_exclusion(self):
+        with tempfile.TemporaryDirectory() as mount_dir:
+            mount_path = Path(mount_dir)
+            brain_folder = mount_path / "MDTestBrain"
+            brain_folder.mkdir()
+
+            # Create mixed files
+            # 1) Lossless (MUST be excluded)
+            (brain_folder / "MDTest-N1-0001_1_0001_lossless.jp2").write_bytes(b"lossless1")
+            (brain_folder / "MDTest-N2-0002_1_0002_lossless.jp2").write_bytes(b"lossless2")
+
+            # 2) Lossy JP2 (Nissl + Fluoro sister)
+            (brain_folder / "MDTest-N1-0001_1_0001_lossy.jp2").write_bytes(b"lossy_n1")
+            (brain_folder / "MDTest-N2-0002_1_0002_lossy.jp2").write_bytes(b"lossy_n2")
+            (brain_folder / "MDTest-F1-0001_1_0001_lossy.jp2").write_bytes(b"lossy_f1")
+
+            # 3) TIFF
+            (brain_folder / "MDTest-N1-0001_1_0001.tif").write_bytes(b"tif_n1")
+            (brain_folder / "MDTest-N2-0002_1_0002.tif").write_bytes(b"tif_n2")
+
+            # 4) PNG
+            (brain_folder / "MDTest-N1-0001_1_0001.png").write_bytes(b"png_n1")
+            (brain_folder / "MDTest-N2-0002_1_0002.png").write_bytes(b"png_n2")
+
+            original_mounts = backend.MOUNT_ROOTS
+            backend.MOUNT_ROOTS = {"test": mount_path}
+            try:
+                # 1. Default call (no format specified) -> discovers formats, excludes lossless
+                res = backend.get_brain_series("test", "MDTestBrain")
+                self.assertEqual(res["brainId"], "MDTestBrain")
+                format_ids = [f["format"] for f in res["availableFormats"]]
+                self.assertIn("lossy_jp2", format_ids)
+                self.assertIn("tif", format_ids)
+                self.assertIn("png", format_ids)
+                self.assertNotIn("lossless", format_ids)
+
+                # Lossless files must NEVER be in slices
+                for s in res["slices"]:
+                    self.assertNotIn("lossless", s["filename"].lower())
+
+                # Default picks lossy_jp2 (3 files: N1, N2, F1)
+                self.assertEqual(res["selectedFormat"], "lossy_jp2")
+                self.assertEqual(res["sliceCount"], 3)
+
+                # Cross-modality sister matching test:
+                # N1 slice should have F1 as sisterModality for section 1 chamber 1
+                n1_slice = next(s for s in res["slices"] if "N1" in s["filename"])
+                self.assertEqual(n1_slice["modality"], "Nissl")
+                self.assertEqual(len(n1_slice["sisterModalities"]), 1)
+                self.assertEqual(n1_slice["sisterModalities"][0]["modality"], "Fluoro")
+                self.assertIn("MDTest-F1", n1_slice["sisterModalities"][0]["filename"])
+
+                # 2. Explicit TIFF filter
+                tif_res = backend.get_brain_series("test", "MDTestBrain", format="tif")
+                self.assertEqual(tif_res["selectedFormat"], "tif")
+                self.assertEqual(tif_res["sliceCount"], 2)
+                for s in tif_res["slices"]:
+                    self.assertTrue(s["filename"].endswith(".tif"))
+
+                # 3. Explicit PNG filter
+                png_res = backend.get_brain_series("test", "MDTestBrain", format="png")
+                self.assertEqual(png_res["selectedFormat"], "png")
+                self.assertEqual(png_res["sliceCount"], 2)
+                for s in png_res["slices"]:
+                    self.assertTrue(s["filename"].endswith(".png"))
+
+                # 4. Modality filter: Fluoro only
+                fluoro_res = backend.get_brain_series("test", "MDTestBrain", format="lossy_jp2", modality="Fluoro")
+                self.assertEqual(fluoro_res["sliceCount"], 1)
+                self.assertIn("MDTest-F1", fluoro_res["slices"][0]["filename"])
+            finally:
+                backend.MOUNT_ROOTS = original_mounts
+
 
 if __name__ == "__main__":
     unittest.main()

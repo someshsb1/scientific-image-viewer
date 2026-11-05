@@ -70,6 +70,12 @@ const els = {
   imageLibraryEmpty: $("#image-library-empty"),
   imageLibraryTotal: $("#image-library-total"),
   imageLibrarySearch: $("#image-library-search"),
+  imageLibraryBatchBar: $("#image-library-batch-bar"),
+  imageLibrarySelectAll: $("#image-library-select-all"),
+  imageLibrarySelectAllText: $("#image-library-select-all-text"),
+  imageLibrarySelectedCount: $("#image-library-selected-count"),
+  imageLibraryDeleteSelected: $("#image-library-delete-selected"),
+  imageLibraryDeleteSelectedText: $("#image-library-delete-selected-text"),
   refreshImageLibrary: $("#refresh-image-library"),
   closeImageLibrary: $("#close-image-library"),
   doneImageLibrary: $("#done-image-library"),
@@ -99,7 +105,6 @@ const els = {
   swcColorMode: $("#swc-color-mode"),
   swcCompartments: $("#swc-compartments"),
   lutPreset: $("#lut-preset"),
-  pinButton: $("#pin-button"),
   addOverlayBtn: $("#add-overlay-btn"),
   companionOverlayCard: $("#companion-overlay-card"),
   companionCount: $("#companion-count"),
@@ -132,6 +137,30 @@ const els = {
   layersSectionSync: $("#layers-section-sync"),
   autoClearOverlaysCheckbox: $("#auto-clear-overlays-checkbox"),
   alignmentOrientationLabel: $("#alignment-orientation-label"),
+  formatPickerDialog: $("#brain-series-format-dialog"),
+  formatPickerTitle: $("#format-picker-title"),
+  formatPickerDesc: $("#format-picker-desc"),
+  formatOptionsList: $("#format-options-list"),
+  closeFormatPicker: $("#close-format-picker"),
+  cancelFormatPicker: $("#cancel-format-picker"),
+  hudFormatBadge: $("#hud-format-badge"),
+  hudSisterModalities: $("#hud-sister-modalities"),
+  navSectionPill: $("#nav-section-pill"),
+  navSectionInput: $("#nav-section-input"),
+  navSectionTotal: $("#nav-section-total"),
+  navSectionSelect: $("#nav-section-select"),
+  jumpSectionDialog: $("#jump-section-dialog"),
+  jumpSectionTitle: $("#jump-section-title"),
+  jumpSectionDesc: $("#jump-section-desc"),
+  jumpSectionInput: $("#jump-section-input"),
+  jumpRangeHint: $("#jump-range-hint"),
+  jumpSectionSlider: $("#jump-section-slider"),
+  jumpSliderDisplay: $("#jump-slider-display"),
+  jumpSliderMaxLabel: $("#jump-slider-max-label"),
+  jumpSectionDropdown: $("#jump-section-dropdown"),
+  closeJumpSection: $("#close-jump-section"),
+  cancelJumpSection: $("#cancel-jump-section"),
+  confirmJumpSection: $("#confirm-jump-section"),
 };
 
 const state = {
@@ -140,6 +169,7 @@ const state = {
   selectedLayerId: null,
   companions: [],
   brainSeries: null,
+  modalitySettings: {},
   autoClearOverlaysOnSectionChange: true,
   browserMounts: [],
   browserMountId: null,
@@ -147,8 +177,6 @@ const state = {
   browserParent: null,
   browserEntries: [],
   browserFilter: "",
-  pins: [],
-  isPinning: false,
   view: { x: 0, y: 0, scale: 1 },
   fitScale: 1,
   dpr: Math.min(window.devicePixelRatio || 1, 2),
@@ -173,6 +201,7 @@ const state = {
   contrastKey: "default",
   imageLibrary: {
     images: [],
+    selectedIds: new Set(),
     total: 0,
     truncated: false,
     requestToken: 0,
@@ -183,7 +212,7 @@ const state = {
 
 const ctx = els.canvas.getContext("2d", { alpha: false });
 const miniCtx = els.minimapCanvas.getContext("2d");
-const IMAGE_EXTENSIONS = new Set(["jp2", "tif", "tiff"]);
+const IMAGE_EXTENSIONS = new Set(["jp2", "tif", "tiff", "png", "jpg", "jpeg"]);
 const OVERLAY_EXTENSIONS = new Set(["swc", "json"]);
 const MAX_FEATURES = 500_000;
 const MAX_JSON_VERTICES = MAX_FEATURES * 2;
@@ -639,8 +668,34 @@ function imageLibraryCanOpen(image) {
   return ["ready", "queued", "processing"].includes(image.status);
 }
 
+function closeActiveImage() {
+  state.image = null;
+  state.layers = [];
+  state.selectedLayerId = null;
+  state.companions = [];
+  state.brainSeries = null;
+  state.tileCache.clear();
+  state.overview = null;
+  overviewGammaCanvas = null;
+  setImageUrl(null);
+  if (els.shell) els.shell.classList.remove("has-image");
+  if (els.empty) els.empty.classList.remove("hidden");
+  [els.zoomIn, els.zoomOut, els.fit, els.reset].forEach((b) => { if (b) b.disabled = true; });
+  if (els.workspaceTitle) els.workspaceTitle.textContent = "scientific image viewer";
+  if (els.statusDimensions) els.statusDimensions.textContent = "—";
+  if (els.statusFormat) els.statusFormat.textContent = "—";
+  if (els.scaleBar) els.scaleBar.classList.add("hidden");
+  if (els.resolutionChip) els.resolutionChip.classList.add("hidden");
+  if (els.minimap) els.minimap.classList.add("hidden");
+  if (els.sectionNavGroup) els.sectionNavGroup.classList.add("hidden");
+  if (els.sectionNavHud) els.sectionNavHud.classList.add("hidden");
+  renderLayerList();
+  updateInspector();
+  scheduleRender();
+}
+
 function imageLibraryDeleteReason(image) {
-  if (image.demo) return "The built-in demo is shared and cannot be removed.";
+  if (image.demo || image.id === "demo-neural-section-v1") return "The built-in demo is shared and cannot be removed.";
   if (state.image?.id === image.id) return "This image is currently open. Open another image before removing it.";
   if (["uploading", "processing"].includes(image.status)) return "This image is still being prepared and cannot be removed yet.";
   return "";
@@ -655,6 +710,62 @@ function updateImageLibrarySummary(matchCount = null) {
     els.imageLibraryTotal.textContent = `Showing ${formatNumber(shown)} of ${formatNumber(total)} images`;
   } else {
     els.imageLibraryTotal.textContent = `${formatNumber(total)} ${total === 1 ? "image" : "images"}`;
+  }
+}
+
+function updateImageLibraryBatchBar() {
+  const allImages = state.imageLibrary.images;
+  if (!allImages.length) {
+    if (els.imageLibraryBatchBar) els.imageLibraryBatchBar.classList.add("hidden");
+    return;
+  }
+  if (els.imageLibraryBatchBar) els.imageLibraryBatchBar.classList.remove("hidden");
+
+  const query = state.imageLibrary.query.trim().toLocaleLowerCase();
+  const visibleImages = query ? allImages.filter((image) => [
+    image.filename,
+    image.id,
+    image.format,
+    imageLibrarySourceLabel(image),
+  ].some((value) => value.toLocaleLowerCase().includes(query))) : allImages;
+
+  const deletableVisible = visibleImages.filter((image) => !imageLibraryDeleteReason(image));
+  const selectedCount = state.imageLibrary.selectedIds.size;
+  const deletableVisibleSelectedCount = deletableVisible.filter((img) => state.imageLibrary.selectedIds.has(img.id)).length;
+
+  if (els.imageLibrarySelectAll) {
+    els.imageLibrarySelectAll.disabled = deletableVisible.length === 0;
+    if (deletableVisible.length === 0) {
+      els.imageLibrarySelectAll.checked = false;
+      els.imageLibrarySelectAll.indeterminate = false;
+    } else if (deletableVisibleSelectedCount === deletableVisible.length) {
+      els.imageLibrarySelectAll.checked = true;
+      els.imageLibrarySelectAll.indeterminate = false;
+    } else if (deletableVisibleSelectedCount > 0) {
+      els.imageLibrarySelectAll.checked = false;
+      els.imageLibrarySelectAll.indeterminate = true;
+    } else {
+      els.imageLibrarySelectAll.checked = false;
+      els.imageLibrarySelectAll.indeterminate = false;
+    }
+  }
+
+  if (els.imageLibrarySelectAllText) {
+    els.imageLibrarySelectAllText.textContent = deletableVisible.length > 0
+      ? `Select all (${deletableVisible.length})`
+      : "Select all";
+  }
+
+  if (els.imageLibrarySelectedCount) {
+    els.imageLibrarySelectedCount.textContent = `${formatNumber(selectedCount)} selected`;
+    els.imageLibrarySelectedCount.classList.toggle("hidden", selectedCount === 0);
+  }
+
+  if (els.imageLibraryDeleteSelected) {
+    els.imageLibraryDeleteSelected.disabled = selectedCount === 0;
+  }
+  if (els.imageLibraryDeleteSelectedText) {
+    els.imageLibraryDeleteSelectedText.textContent = selectedCount > 0 ? `Delete selected (${selectedCount})` : "Delete selected";
   }
 }
 
@@ -701,6 +812,7 @@ function renderImageLibrary() {
   if (!allImages.length) {
     els.imageLibraryList.classList.add("hidden");
     els.imageLibraryEmpty.classList.remove("hidden");
+    updateImageLibraryBatchBar();
     return;
   }
   els.imageLibraryList.classList.remove("hidden");
@@ -729,6 +841,7 @@ function renderImageLibrary() {
     });
     noMatches.append(copy, clear);
     els.imageLibraryList.append(noMatches);
+    updateImageLibraryBatchBar();
     return;
   }
 
@@ -736,14 +849,39 @@ function renderImageLibrary() {
     const current = state.image?.id === image.id;
     const openable = imageLibraryCanOpen(image);
     const removeReason = imageLibraryDeleteReason(image);
+    const isSelected = state.imageLibrary.selectedIds.has(image.id);
     const item = document.createElement("article");
     item.className = "image-library-item";
     item.setAttribute("role", "listitem");
     item.classList.toggle("current", current);
+    item.classList.toggle("selected", isSelected);
     item.dataset.imageId = image.id;
 
     const identity = document.createElement("div");
     identity.className = "image-library-identity";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "image-library-checkbox";
+    checkbox.setAttribute("aria-label", `Select ${image.filename}`);
+    checkbox.checked = isSelected;
+    const cannotDelete = Boolean(removeReason);
+    if (cannotDelete) {
+      checkbox.disabled = true;
+      checkbox.title = removeReason;
+    } else {
+      checkbox.addEventListener("change", (e) => {
+        e.stopPropagation();
+        if (checkbox.checked) {
+          state.imageLibrary.selectedIds.add(image.id);
+        } else {
+          state.imageLibrary.selectedIds.delete(image.id);
+        }
+        item.classList.toggle("selected", checkbox.checked);
+        updateImageLibraryBatchBar();
+      });
+    }
+
     const glyph = document.createElement("span");
     glyph.className = "image-library-glyph";
     glyph.innerHTML = iconUse("i-image");
@@ -771,7 +909,7 @@ function renderImageLibrary() {
     const source = document.createElement("small");
     source.textContent = `${imageLibrarySourceLabel(image)} · ${image.format} · ID ${image.id.slice(0, 8)}`;
     copy.append(titleLine, source);
-    identity.append(glyph, copy);
+    identity.append(checkbox, glyph, copy);
 
     const facts = document.createElement("div");
     facts.className = "image-library-facts";
@@ -822,6 +960,7 @@ function renderImageLibrary() {
     item.append(identity, facts, stateCell, actions);
     els.imageLibraryList.append(item);
   }
+  updateImageLibraryBatchBar();
 }
 
 async function loadImageLibrary() {
@@ -835,6 +974,10 @@ async function loadImageLibrary() {
     state.imageLibrary.images = normalizeImageLibrary(payload);
     state.imageLibrary.total = Number.isFinite(Number(payload?.total)) ? Number(payload.total) : state.imageLibrary.images.length;
     state.imageLibrary.truncated = Boolean(payload?.truncated);
+    const validIds = new Set(state.imageLibrary.images.map((img) => img.id));
+    for (const id of Array.from(state.imageLibrary.selectedIds)) {
+      if (!validIds.has(id)) state.imageLibrary.selectedIds.delete(id);
+    }
     renderImageLibrary();
     return true;
   } catch (error) {
@@ -906,6 +1049,10 @@ async function deleteImageLibraryRecord(image, button) {
     await responseJson(await fetch(`/api/images/${encodeURIComponent(image.id)}`, { method: "DELETE" }));
     state.imageLibrary.images = state.imageLibrary.images.filter((candidate) => candidate.id !== image.id);
     state.imageLibrary.total = Math.max(0, state.imageLibrary.total - 1);
+    state.imageLibrary.selectedIds.delete(image.id);
+    if (state.image?.id === image.id) {
+      closeActiveImage();
+    }
     renderImageLibrary();
     toast("Image removed", image.sourceKind === "mounted"
       ? `${image.filename} was unregistered; the mounted source file was not changed.`
@@ -917,6 +1064,84 @@ async function deleteImageLibraryRecord(image, button) {
     button.removeAttribute("aria-busy");
     toast("Could not remove image", error.message, "error", 7000);
     return false;
+  }
+}
+
+async function deleteSelectedImageLibraryRecords() {
+  const selectedIds = Array.from(state.imageLibrary.selectedIds);
+  if (!selectedIds.length) return false;
+
+  const selectedImages = state.imageLibrary.images.filter((img) => state.imageLibrary.selectedIds.has(img.id));
+  const count = selectedImages.length;
+  if (!count) return false;
+
+  const hasMounted = selectedImages.some((img) => img.sourceKind === "mounted");
+  const mountedNote = hasMounted
+    ? "\n\nAny mounted source files stay untouched in their original locations; only their NeuroScope registration and cache will be removed."
+    : "\n\nThis removes their saved NeuroScope records and generated tiles.";
+
+  const message = `Permanently remove ${count} selected ${count === 1 ? "image" : "images"}?${mountedNote}`;
+  if (!window.confirm(message)) return false;
+
+  if (els.imageLibraryDeleteSelected) {
+    els.imageLibraryDeleteSelected.disabled = true;
+    els.imageLibraryDeleteSelected.setAttribute("aria-busy", "true");
+  }
+  if (els.imageLibraryDeleteSelectedText) {
+    els.imageLibraryDeleteSelectedText.textContent = "Deleting…";
+  }
+
+  const refillTruncatedCatalog = state.imageLibrary.truncated;
+
+  try {
+    const res = await fetch("/api/images/batch-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image_ids: selectedIds }),
+    });
+
+    let removedIds = [];
+    if (res.ok) {
+      const data = await res.json();
+      removedIds = data.removed || [];
+    } else {
+      const results = await Promise.allSettled(
+        selectedIds.map((id) => fetch(`/api/images/${encodeURIComponent(id)}`, { method: "DELETE" }))
+      );
+      removedIds = selectedIds.filter((_, idx) => results[idx].status === "fulfilled" && results[idx].value.ok);
+    }
+
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      state.imageLibrary.images = state.imageLibrary.images.filter((img) => !removedSet.has(img.id));
+      state.imageLibrary.total = Math.max(0, state.imageLibrary.total - removedIds.length);
+      for (const id of removedIds) {
+        state.imageLibrary.selectedIds.delete(id);
+      }
+
+      if (state.image && removedSet.has(state.image.id)) {
+        closeActiveImage();
+      }
+
+      renderImageLibrary();
+      toast("Images removed", `Successfully removed ${removedIds.length} ${removedIds.length === 1 ? "image" : "images"}.`);
+
+      if (refillTruncatedCatalog && els.imageLibraryDialog.open) {
+        await loadImageLibrary();
+      }
+      return true;
+    } else {
+      toast("Could not remove images", "No images were removed.", "error");
+      return false;
+    }
+  } catch (error) {
+    toast("Delete failed", error.message, "error", 7000);
+    return false;
+  } finally {
+    if (els.imageLibraryDeleteSelected) {
+      els.imageLibraryDeleteSelected.removeAttribute("aria-busy");
+      updateImageLibraryBatchBar();
+    }
   }
 }
 
@@ -1120,7 +1345,7 @@ function renderFileBrowserList() {
     return a.name.localeCompare(b.name);
   });
 
-  const imageFilesCount = state.browserEntries.filter(e => e.type === "file" && IMAGE_EXTENSIONS.has(extensionOf(e.name))).length;
+  const imageFilesCount = state.browserEntries.filter(e => e.type === "file" && IMAGE_EXTENSIONS.has(extensionOf(e.name)) && !e.name.toLowerCase().includes("lossless")).length;
   if (imageFilesCount >= 3) {
     const seriesHeader = document.createElement("div");
     seriesHeader.className = "file-browser-series-banner";
@@ -1454,7 +1679,7 @@ async function openDemo() {
 }
 
 async function activateImage(metadata, options = {}) {
-  const preservedOverlays = options.preserveOverlays ? state.layers.filter(l => l.kind !== "base") : [];
+  const preservedOverlays = options.preserveOverlays ? state.layers.filter(l => l.kind !== "base" && l.kind !== "image_overlay") : [];
   if (!options.preserveOverlays) {
     state.layers.forEach(disposeIndexedLayer);
   }
@@ -1467,12 +1692,6 @@ async function activateImage(metadata, options = {}) {
   overviewAppliedGamma = 1.0;
   state.contrast = { brightness: 0, contrast: 0, gamma: 1.0, lut: "normal" };
   state.contrastKey = "default";
-  state.pins = [];
-  state.isPinning = false;
-  if (els.shell) {
-    els.shell.classList.remove("pinning");
-  }
-  if (els.pinButton) els.pinButton.classList.remove("active");
   if (els.lutPreset) els.lutPreset.value = "normal";
 
   state.layers = [{
@@ -1488,7 +1707,7 @@ async function activateImage(metadata, options = {}) {
   els.empty.classList.add("hidden");
   hideProcessing();
   els.shell.classList.add("has-image");
-  [els.zoomIn, els.zoomOut, els.fit, els.reset, els.pinButton].forEach((button) => {
+  [els.zoomIn, els.zoomOut, els.fit, els.reset].forEach((button) => {
     if (button) button.disabled = false;
   });
   els.workspaceTitle.textContent = fileStem(metadata.filename);
@@ -1636,8 +1855,9 @@ function tileUrl(level, x, y) {
   return `/api/images/${encodeURIComponent(state.image.id)}/tiles/${level}/${x}_${y}.${state.image.tileFormat}`;
 }
 
-function requestTile(level, x, y) {
-  const key = `${state.image.id}:${level}:${x}:${y}`;
+function requestTileForImage(targetImage, level, x, y) {
+  if (!targetImage?.id) return { status: "error" };
+  const key = `${targetImage.id}:${level}:${x}:${y}`;
   let entry = state.tileCache.get(key);
   if (entry?.status === "error" && Date.now() >= entry.retryAfter) {
     state.tileCache.delete(key);
@@ -1647,7 +1867,8 @@ function requestTile(level, x, y) {
     entry.lastUsed = state.tileFrame;
     return entry;
   }
-  const url = tileUrl(level, x, y);
+  const tileFmt = targetImage.tileFormat || "jpg";
+  const url = `/api/images/${encodeURIComponent(targetImage.id)}/tiles/${level}/${x}_${y}.${tileFmt}`;
   entry = {
     image: null,
     status: "loading",
@@ -1687,6 +1908,10 @@ function requestTile(level, x, y) {
   };
   load();
   return entry;
+}
+
+function requestTile(level, x, y) {
+  return requestTileForImage(state.image, level, x, y);
 }
 
 function pruneTileCache() {
@@ -1834,50 +2059,36 @@ function getCanvasFilter(contrastState) {
   }
 }
 
-function drawPinsOverlay() {
-  if (!state.pins || state.pins.length === 0) return;
-  ctx.save();
-  for (const pin of state.pins) {
-    const screen = imageToScreen(pin.x, pin.y);
-    if (screen.x < -40 || screen.y < -40 || screen.x > state.viewportWidth + 40 || screen.y > state.viewportHeight + 40) continue;
-
-    ctx.beginPath();
-    ctx.arc(screen.x, screen.y, 8, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(255, 145, 0, 0.28)";
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.arc(screen.x, screen.y, 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = pin.color || "#ff9100";
-    ctx.fill();
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    if (pin.label) {
-      ctx.font = "bold 10px system-ui, sans-serif";
-      const metrics = ctx.measureText(pin.label);
-      const w = metrics.width + 10;
-      const h = 17;
-      const lx = screen.x + 8;
-      const ly = screen.y - 8;
-
-      ctx.fillStyle = "rgba(9, 20, 27, 0.92)";
-      ctx.strokeStyle = pin.color || "#ff9100";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(lx, ly - h / 2, w, h, 4);
-      else ctx.rect(lx, ly - h / 2, w, h);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = "#ffffff";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText(pin.label, lx + 5, ly);
-    }
+function modalityColor(modality) {
+  switch ((modality || "").toLowerCase()) {
+    case "fluoro": return "#34d399";
+    case "nissl": return "#a78bfa";
+    case "myelin": return "#f59e0b";
+    case "he": return "#f43f5e";
+    default: return "#38bdf8";
   }
-  ctx.restore();
+}
+
+function modalityDefaultOpacity(modality) {
+  switch ((modality || "").toLowerCase()) {
+    case "fluoro": return 0.85;
+    default: return 0.65;
+  }
+}
+
+let overlayLayerCanvas = null;
+let overlayLayerCtx = null;
+
+function getOverlayLayerCanvas(width, height) {
+  if (!overlayLayerCanvas) {
+    overlayLayerCanvas = document.createElement("canvas");
+    overlayLayerCtx = overlayLayerCanvas.getContext("2d");
+  }
+  if (overlayLayerCanvas.width !== width || overlayLayerCanvas.height !== height) {
+    overlayLayerCanvas.width = width;
+    overlayLayerCanvas.height = height;
+  }
+  return { canvas: overlayLayerCanvas, ctx: overlayLayerCtx };
 }
 
 function render() {
@@ -1916,10 +2127,37 @@ function render() {
     state.tileStats = { requested: 0, loaded: 0 };
   }
 
-  renderOverlays();
-  if (state.pins && state.pins.length > 0) {
-    drawPinsOverlay();
+  // Render all active image overlays (sister modalities: Fluoro, Myelin, HE, etc.)
+  const imageOverlays = state.layers.filter(l => l.kind === "image_overlay" && l.visible && l.imageMetadata);
+  if (imageOverlays.length > 0) {
+    const { canvas: layerCanvas, ctx: layerCtx } = getOverlayLayerCanvas(els.canvas.width, els.canvas.height);
+    for (const layer of imageOverlays) {
+      layerCtx.clearRect(0, 0, layerCanvas.width, layerCanvas.height);
+
+      const layerMeta = layer.imageMetadata;
+      const layerScale = layer.scale || 1.0;
+      const layerOffsetX = layer.offsetX || 0;
+      const layerOffsetY = layer.offsetY || 0;
+
+      if (layer.overviewCanvas) {
+        layerCtx.imageSmoothingEnabled = true;
+        const destX = state.view.x + layerOffsetX * state.view.scale;
+        const destY = state.view.y + layerOffsetY * state.view.scale;
+        const destW = layerMeta.width * layerScale * state.view.scale;
+        const destH = layerMeta.height * layerScale * state.view.scale;
+        layerCtx.drawImage(layer.overviewCanvas, destX, destY, destW, destH);
+      }
+
+      drawVisibleTilesForImage(layerMeta, layerScale, layerOffsetX, layerOffsetY, false, layerCtx);
+
+      ctx.save();
+      ctx.globalAlpha = layer.opacity;
+      ctx.drawImage(layerCanvas, 0, 0);
+      ctx.restore();
+    }
   }
+
+  renderOverlays();
 
   ctx.strokeStyle = "rgba(137, 165, 179, .18)";
   ctx.lineWidth = 1;
@@ -1929,20 +2167,26 @@ function render() {
   pruneTileCache();
 }
 
-function drawVisibleTiles() {
-  const level = deepZoomLevel();
-  const dims = levelDimensions(level);
-  const tiles = tileDimensions();
-  const topLeft = screenToImage(0, 0);
-  const bottomRight = screenToImage(state.viewportWidth, state.viewportHeight);
-  const minX = Math.max(0, Math.min(state.image.width, topLeft.x));
-  const minY = Math.max(0, Math.min(state.image.height, topLeft.y));
-  const maxX = Math.max(0, Math.min(state.image.width, bottomRight.x));
-  const maxY = Math.max(0, Math.min(state.image.height, bottomRight.y));
-  const xStart = Math.max(0, Math.floor((minX * dims.scale) / tiles.width));
-  const yStart = Math.max(0, Math.floor((minY * dims.scale) / tiles.height));
-  const xEnd = Math.min(Math.ceil(dims.width / tiles.width) - 1, Math.floor((maxX * dims.scale) / tiles.width));
-  const yEnd = Math.min(Math.ceil(dims.height / tiles.height) - 1, Math.floor((maxY * dims.scale) / tiles.height));
+function drawVisibleTilesForImage(targetImage, layerScale = 1.0, layerOffsetX = 0, layerOffsetY = 0, applyContrast = false, targetCtx = ctx) {
+  if (!targetImage) return;
+
+  const effectiveScale = state.view.scale * layerScale;
+  const maxLevel = targetImage.maxLevel || 8;
+  const level = Math.max(0, Math.min(maxLevel, Math.ceil(Math.log2(effectiveScale)) + maxLevel));
+  const dims = levelDimensions(level, targetImage);
+  const tiles = tileDimensions(targetImage);
+
+  const imgMinX = Math.max(0, Math.min(targetImage.width, (((0 - state.view.x) / state.view.scale - layerOffsetX) / layerScale)));
+  const imgMaxX = Math.max(0, Math.min(targetImage.width, (((state.viewportWidth - state.view.x) / state.view.scale - layerOffsetX) / layerScale)));
+  const imgMinY = Math.max(0, Math.min(targetImage.height, (((0 - state.view.y) / state.view.scale - layerOffsetY) / layerScale)));
+  const imgMaxY = Math.max(0, Math.min(targetImage.height, (((state.viewportHeight - state.view.y) / state.view.scale - layerOffsetY) / layerScale)));
+
+  if (imgMinX >= imgMaxX || imgMinY >= imgMaxY) return;
+
+  const xStart = Math.max(0, Math.floor((imgMinX * dims.scale) / tiles.width));
+  const yStart = Math.max(0, Math.floor((imgMinY * dims.scale) / tiles.height));
+  const xEnd = Math.min(Math.ceil(dims.width / tiles.width) - 1, Math.floor((imgMaxX * dims.scale) / tiles.width));
+  const yEnd = Math.min(Math.ceil(dims.height / tiles.height) - 1, Math.floor((imgMaxY * dims.scale) / tiles.height));
 
   const centerX = (xStart + xEnd) / 2;
   const centerY = (yStart + yEnd) / 2;
@@ -1952,7 +2196,6 @@ function drawVisibleTiles() {
       tileCoords.push({ x, y, dist: (x - centerX) ** 2 + (y - centerY) ** 2 });
     }
   }
-  // Center-outward priority sorting: closest to viewport center loads first
   tileCoords.sort((a, b) => a.dist - b.dist);
 
   let requested = 0;
@@ -1960,25 +2203,26 @@ function drawVisibleTiles() {
 
   for (const { x, y } of tileCoords) {
     requested += 1;
-    const entry = requestTile(level, x, y);
+    const entry = requestTileForImage(targetImage, level, x, y);
     const levelX = x * tiles.width;
     const levelY = y * tiles.height;
     const sourceWidth = Math.min(tiles.width, dims.width - levelX);
     const sourceHeight = Math.min(tiles.height, dims.height - levelY);
     const imageX = levelX / dims.scale;
     const imageY = levelY / dims.scale;
-    const destination = imageToScreen(imageX, imageY);
-    const destinationWidth = (sourceWidth / dims.scale) * state.view.scale;
-    const destinationHeight = (sourceHeight / dims.scale) * state.view.scale;
 
-    if (entry.status === "ready") {
+    const destX = state.view.x + (layerOffsetX + imageX * layerScale) * state.view.scale;
+    const destY = state.view.y + (layerOffsetY + imageY * layerScale) * state.view.scale;
+    const destW = (sourceWidth / dims.scale) * layerScale * state.view.scale;
+    const destH = (sourceHeight / dims.scale) * layerScale * state.view.scale;
+
+    if (entry.status === "ready" && entry.image) {
       loaded += 1;
-      ctx.imageSmoothingEnabled = true;
-      const tileSource = getAdjustedTileSource(entry, state.contrast.gamma);
-      ctx.drawImage(tileSource, destination.x, destination.y, destinationWidth + 0.35, destinationHeight + 0.35);
+      targetCtx.imageSmoothingEnabled = true;
+      const tileSource = applyContrast ? getAdjustedTileSource(entry, state.contrast.gamma) : entry.image;
+      targetCtx.drawImage(tileSource, destX, destY, destW + 0.35, destH + 0.35);
     } else if (level > 0) {
-      // Ancestor fallback: render scaled parent tile subregion while loading to prevent black flashes
-      const parentKey = `${state.image.id}:${level - 1}:${Math.floor(x / 2)}:${Math.floor(y / 2)}`;
+      const parentKey = `${targetImage.id}:${level - 1}:${Math.floor(x / 2)}:${Math.floor(y / 2)}`;
       const parentEntry = state.tileCache.get(parentKey);
       if (parentEntry?.status === "ready" && parentEntry.image) {
         const subX = (x % 2) * (tiles.width / 2);
@@ -1986,24 +2230,27 @@ function drawVisibleTiles() {
         const subW = Math.min(tiles.width / 2, (parentEntry.image.naturalWidth || tiles.width) - subX);
         const subH = Math.min(tiles.height / 2, (parentEntry.image.naturalHeight || tiles.height) - subY);
         if (subW > 0 && subH > 0) {
-          ctx.imageSmoothingEnabled = true;
-          const parentSource = getAdjustedTileSource(parentEntry, state.contrast.gamma);
-          ctx.drawImage(
-            parentSource,
-            subX, subY, subW, subH,
-            destination.x, destination.y, destinationWidth + 0.35, destinationHeight + 0.35
-          );
+          targetCtx.imageSmoothingEnabled = true;
+          const parentSource = applyContrast ? getAdjustedTileSource(parentEntry, state.contrast.gamma) : parentEntry.image;
+          targetCtx.drawImage(parentSource, subX, subY, subW, subH, destX, destY, destW + 0.35, destH + 0.35);
         }
       }
     }
 
-    if (state.showTileGrid) {
-      ctx.strokeStyle = "rgba(85, 226, 214, .38)";
-      ctx.lineWidth = 0.75;
-      ctx.strokeRect(destination.x + 0.5, destination.y + 0.5, destinationWidth - 1, destinationHeight - 1);
+    if (state.showTileGrid && applyContrast) {
+      targetCtx.strokeStyle = "rgba(85, 226, 214, .38)";
+      targetCtx.lineWidth = 0.75;
+      targetCtx.strokeRect(destX + 0.5, destY + 0.5, destW - 1, destH - 1);
     }
   }
-  state.tileStats = { requested, loaded };
+
+  if (targetImage.id === state.image?.id) {
+    state.tileStats = { requested, loaded };
+  }
+}
+
+function drawVisibleTiles() {
+  return drawVisibleTilesForImage(state.image, 1.0, 0, 0, true, ctx);
 }
 
 function loadOverview() {
@@ -2058,6 +2305,62 @@ function loadOverview() {
   for (let y = 0; y < rows; y += 1) {
     for (let x = 0; x < columns; x += 1) {
       loadOverviewTile(x, y);
+    }
+  }
+}
+
+function loadOverviewForLayer(layer) {
+  const targetImage = layer?.imageMetadata;
+  if (!targetImage || layer.overviewLoading) return;
+  layer.overviewLoading = true;
+  let level = targetImage.maxLevel || 8;
+  while (level > 0) {
+    const dims = levelDimensions(level, targetImage);
+    if (dims.width <= 1000 && dims.height <= 700) break;
+    level -= 1;
+  }
+  const dims = levelDimensions(level, targetImage);
+  const overview = document.createElement("canvas");
+  overview.width = dims.width;
+  overview.height = dims.height;
+  const overviewCtx = overview.getContext("2d");
+  const tiles = tileDimensions(targetImage);
+  const sourceImageId = targetImage.id;
+  const columns = Math.ceil(dims.width / tiles.width);
+  const rows = Math.ceil(dims.height / tiles.height);
+  let remaining = columns * rows;
+  let loaded = 0;
+  const tileFmt = targetImage.tileFormat || "jpg";
+  const loadLayerOverviewTile = (x, y, retryNumber = 0) => {
+    if (!state.layers.some(l => l.id === layer.id && l.imageMetadata?.id === sourceImageId)) return;
+    const image = new Image();
+    image.decoding = "async";
+    image.crossOrigin = "anonymous";
+    image.onload = () => {
+      if (!state.layers.some(l => l.id === layer.id && l.imageMetadata?.id === sourceImageId)) return;
+      overviewCtx.drawImage(image, x * tiles.width, y * tiles.height);
+      loaded += 1;
+      remaining -= 1;
+      if (loaded > 0) {
+        layer.overviewCanvas = overview;
+        scheduleRender();
+      }
+      if (remaining === 0) layer.overviewLoading = false;
+    };
+    image.onerror = () => {
+      if (!state.layers.some(l => l.id === layer.id && l.imageMetadata?.id === sourceImageId)) return;
+      if (retryNumber < TILE_RETRY_LIMIT) {
+        window.setTimeout(() => loadLayerOverviewTile(x, y, retryNumber + 1), tileRetryDelay(retryNumber + 1));
+      } else {
+        remaining -= 1;
+        if (remaining === 0) layer.overviewLoading = false;
+      }
+    };
+    image.src = `/api/images/${encodeURIComponent(sourceImageId)}/tiles/${level}/${x}_${y}.${tileFmt}`;
+  };
+  for (let y = 0; y < rows; y += 1) {
+    for (let x = 0; x < columns; x += 1) {
+      loadLayerOverviewTile(x, y);
     }
   }
 }
@@ -2876,7 +3179,8 @@ function addIndexedJsonLayer(metadata, notify = true) {
 }
 
 function layerTypeLabel(layer) {
-  if (layer.kind === "base") return `${state.image.format} · Base image`;
+  if (layer.kind === "base") return `${state.image?.format || "JP2"} · Base image`;
+  if (layer.kind === "image_overlay") return `${layer.modality || "Modality"} Overlay · ${layer.imageMetadata?.format || "JP2"}`;
   if (layer.kind === "swc") return `SWC skeleton · ${formatNumber(layer.nodes.length)} nodes`;
   if (layer.indexed) return `Indexed GeoJSON · ${formatNumber(layer.featureCount)} features`;
   return `Spatial JSON · ${formatNumber(layer.featureCount)} features`;
@@ -2892,12 +3196,13 @@ function renderLayerList() {
   if (els.layersSectionSync) els.layersSectionSync.classList.toggle("hidden", !hasSeries);
 
   els.layerList.innerHTML = state.layers.map((layer) => {
-    const icon = layer.kind === "base" ? "i-image" : layer.kind === "swc" ? "i-network" : "i-points";
+    const icon = layer.kind === "base" || layer.kind === "image_overlay" ? "i-image" : layer.kind === "swc" ? "i-network" : "i-points";
     const eye = layer.visible ? "i-eye" : "i-eye-off";
+    const canAlign = layer.kind !== "base" && layer.kind !== "image_overlay";
     return `<div class="layer-item ${layer.id === state.selectedLayerId ? "selected" : ""} ${layer.visible ? "" : "is-hidden"}" data-layer-id="${layer.id}">
       <span class="layer-symbol ${layer.kind === "base" ? "base" : ""}" style="--layer-color:${layer.color}">${iconUse(icon)}</span>
       <span class="layer-copy"><strong title="${escapeHtml(layer.name)}">${escapeHtml(layer.name)}</strong><span>${escapeHtml(layerTypeLabel(layer))}</span></span>
-      ${layer.kind !== "base" ? `<button class="icon-button compact align-layer-button" data-action="align" title="Align overlay (Flip Y)">🔄</button>` : ""}
+      ${canAlign ? `<button class="icon-button compact align-layer-button" data-action="align" title="Align overlay (Flip Y)">🔄</button>` : ""}
       <button class="icon-button visibility-button" data-action="visibility" title="${layer.visible ? "Hide" : "Show"} layer">${iconUse(eye)}</button>
       <span class="layer-opacity">${Math.round(layer.opacity * 100)}%</span>
     </div>`;
@@ -3045,13 +3350,20 @@ function selectLayer(id) {
 
 function toggleLayer(layer) {
   layer.visible = !layer.visible;
+  if (layer.modality) {
+    state.modalitySettings[layer.modality] = {
+      ...(state.modalitySettings[layer.modality] || {}),
+      visible: layer.visible,
+    };
+  }
   renderLayerList();
   updateInspector();
+  renderSectionNav();
   scheduleRender();
 }
 
 function outsideRatio(layer) {
-  if (!state.image) return 0;
+  if (!state.image || layer.kind === "image_overlay") return 0;
   const samples = layer.kind === "swc"
     ? layer.nodes
     : layer.indexed
@@ -3089,7 +3401,12 @@ function updateInspector() {
   const overlay = layer.kind !== "base";
   const isBase = layer.kind === "base";
   const isSwc = layer.kind === "swc";
-  $$(".overlay-only", els.inspectorContent).forEach((element) => element.classList.toggle("hidden", !overlay));
+  const isImageOverlay = layer.kind === "image_overlay";
+  const isVectorOverlay = overlay && !isImageOverlay;
+  $$(".overlay-only", els.inspectorContent).forEach((element) => {
+    if (element.classList.contains("image-overlay-only")) return;
+    element.classList.toggle("hidden", !isVectorOverlay);
+  });
   $$(".base-only", els.inspectorContent).forEach((element) => element.classList.toggle("hidden", !isBase));
   $$(".swc-only", els.inspectorContent).forEach((element) => element.classList.toggle("hidden", !isSwc));
   if (isSwc) {
@@ -3175,6 +3492,12 @@ function updateInspector() {
     state.image.format.startsWith("TIFF")
       ? ["TIFF page", state.image.pages > 1 ? `1 of ${state.image.pages} (MVP)` : "1"]
       : ["JP2 source", `${resolutionLevels} resolution level${resolutionLevels === 1 ? "" : "s"}`],
+  ] : layer.kind === "image_overlay" ? [
+    ["Modality", layer.modality || "Image Overlay"],
+    ["Filename", layer.filename || layer.name],
+    ["Dimensions", `${formatNumber(layer.imageMetadata?.width || 0)} × ${formatNumber(layer.imageMetadata?.height || 0)}`],
+    ["Format", layer.imageMetadata?.format || "JP2"],
+    ["Tile grid", `${layer.imageMetadata?.tileWidth || 256} × ${layer.imageMetadata?.tileHeight || 256}px`],
   ] : layer.kind === "swc" ? [
     ["Nodes", formatNumber(layer.nodes.length)],
     ["Roots", formatNumber(layer.roots)],
@@ -3491,6 +3814,12 @@ els.opacityRange.addEventListener("input", () => {
   layer.opacity = Number(els.opacityRange.value) / 100;
   els.opacityOutput.textContent = `${els.opacityRange.value}%`;
   els.opacityRange.style.setProperty("--range-progress", `${els.opacityRange.value}%`);
+  if (layer.modality) {
+    state.modalitySettings[layer.modality] = {
+      ...(state.modalitySettings[layer.modality] || {}),
+      opacity: layer.opacity,
+    };
+  }
   renderLayerList();
   scheduleRender();
 });
@@ -3558,22 +3887,6 @@ els.flipY.addEventListener("change", () => {
 });
 els.removeLayer.addEventListener("click", removeSelectedLayer);
 
-function togglePinMode() {
-  if (!state.image) return;
-  state.isPinning = !state.isPinning;
-  if (state.isPinning) {
-    if (els.shell) {
-      els.shell.classList.add("pinning");
-    }
-    if (els.pinButton) els.pinButton.classList.add("active");
-    toast("Landmark Pin Mode", "Click on the image to drop a labeled landmark pin.", "info", 3500);
-  } else {
-    if (els.shell) els.shell.classList.remove("pinning");
-    if (els.pinButton) els.pinButton.classList.remove("active");
-  }
-}
-if (els.pinButton) els.pinButton.addEventListener("click", togglePinMode);
-
 function updateContrast() {
   const b = Number(els.brightnessRange.value) || 0;
   const c = Number(els.contrastRange.value) || 0;
@@ -3623,6 +3936,33 @@ els.imageLibraryDialog.addEventListener("click", (event) => {
   if (event.target === els.imageLibraryDialog) closeImageLibrary();
 });
 els.imageLibraryDialog.addEventListener("close", () => { state.imageLibrary.requestToken += 1; });
+if (els.imageLibrarySelectAll) {
+  els.imageLibrarySelectAll.addEventListener("change", () => {
+    const query = state.imageLibrary.query.trim().toLocaleLowerCase();
+    const visibleImages = query ? state.imageLibrary.images.filter((image) => [
+      image.filename,
+      image.id,
+      image.format,
+      imageLibrarySourceLabel(image),
+    ].some((value) => value.toLocaleLowerCase().includes(query))) : state.imageLibrary.images;
+
+    const deletableVisible = visibleImages.filter((image) => !imageLibraryDeleteReason(image));
+
+    if (els.imageLibrarySelectAll.checked) {
+      for (const img of deletableVisible) {
+        state.imageLibrary.selectedIds.add(img.id);
+      }
+    } else {
+      for (const img of deletableVisible) {
+        state.imageLibrary.selectedIds.delete(img.id);
+      }
+    }
+    renderImageLibrary();
+  });
+}
+if (els.imageLibraryDeleteSelected) {
+  els.imageLibraryDeleteSelected.addEventListener("click", () => void deleteSelectedImageLibraryRecords());
+}
 els.fileBrowserUp.addEventListener("click", () => {
   if (state.browserParent !== null && state.browserParent !== undefined) {
     void loadFileBrowserDirectory(state.browserMountId, state.browserParent);
@@ -3658,25 +3998,6 @@ els.shell.addEventListener("wheel", (event) => {
 els.shell.addEventListener("pointerdown", (event) => {
   if (event.target.closest("button") || event.target.closest(".hud-chip") || event.target.closest(".minimap") || event.target.closest(".section-nav-hud")) return;
   if (!state.image || event.button !== 0) return;
-  if (state.isPinning) {
-    const rect = els.shell.getBoundingClientRect();
-    const imgPt = screenToImage(event.clientX - rect.left, event.clientY - rect.top);
-    const defaultLabel = `Landmark ${state.pins.length + 1}`;
-    const label = window.prompt(`Enter landmark label for (${Math.round(imgPt.x)}, ${Math.round(imgPt.y)}):`, defaultLabel);
-    if (label !== null) {
-      state.pins.push({
-        id: crypto.randomUUID(),
-        x: imgPt.x,
-        y: imgPt.y,
-        label: label.trim() || defaultLabel,
-        color: "#ff9100",
-        createdAt: new Date().toISOString(),
-      });
-      scheduleRender();
-      toast("Landmark Placed", `Pinned "${label || defaultLabel}" at (${Math.round(imgPt.x)}, ${Math.round(imgPt.y)})`);
-    }
-    return;
-  }
   els.shell.setPointerCapture(event.pointerId);
   state.pointer = { id: event.pointerId, clientX: event.clientX, clientY: event.clientY, startX: event.clientX, startY: event.clientY };
   state.moved = false;
@@ -3703,17 +4024,73 @@ function navigateSerialSection(delta) {
   }
 }
 
-async function openBrainSeries(mountId, path, initialSliceIndex, autoActivate = true) {
+function showBrainSeriesFormatDialog(mountId, path, availableFormats, initialSliceIndex, brainId) {
+  if (!els.formatPickerDialog || !els.formatOptionsList) return;
+
+  if (els.formatPickerTitle) els.formatPickerTitle.textContent = `Choose Format for ${brainId || "Brain Volume"}`;
+  if (els.formatPickerDesc) {
+    els.formatPickerDesc.textContent = `This brain directory contains sections in ${availableFormats.length} formats. Lossless JP2 files are excluded. Choose which format to open:`;
+  }
+  els.formatOptionsList.innerHTML = "";
+
+  const FORMAT_DESCRIPTIONS = {
+    lossy_jp2: { icon: "⚡", tag: "Recommended · Fast on-demand streaming" },
+    tif: { icon: "📄", tag: "Full-resolution TIFF sequence" },
+    png: { icon: "🖼️", tag: "Standard web PNG images" },
+    jpg: { icon: "📸", tag: "Standard compressed JPEG" },
+  };
+
+  for (const fmt of availableFormats) {
+    const meta = FORMAT_DESCRIPTIONS[fmt.format] || { icon: "📁", tag: "Image sequence" };
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = `format-card${state.brainSeries?.selectedFormat === fmt.format ? " active" : ""}`;
+    card.innerHTML = `
+      <div class="format-card-header">
+        <span class="format-card-icon">${meta.icon}</span>
+        <span class="format-card-count">${formatNumber(fmt.count)} sections</span>
+      </div>
+      <div class="format-card-title">${escapeHtml(fmt.label)}</div>
+      <div class="format-card-meta">${meta.tag}</div>
+    `;
+    card.addEventListener("click", () => {
+      closeBrainSeriesFormatDialog();
+      void openBrainSeries(mountId, path, initialSliceIndex, true, fmt.format);
+    });
+    els.formatOptionsList.appendChild(card);
+  }
+
+  els.formatPickerDialog.showModal();
+}
+
+function closeBrainSeriesFormatDialog() {
+  if (els.formatPickerDialog?.open) {
+    els.formatPickerDialog.close();
+  }
+}
+
+async function openBrainSeries(mountId, path, initialSliceIndex, autoActivate = true, formatFilter = null, modalityFilter = null) {
   if (autoActivate) {
     showProcessing({ filename: "Discovering serial brain sections…", progress: 5, status: "processing" });
   }
   try {
-    const url = `/api/mounts/${encodeURIComponent(mountId)}/brain-series?path=${encodeURIComponent(path)}`;
+    let url = `/api/mounts/${encodeURIComponent(mountId)}/brain-series?path=${encodeURIComponent(path)}`;
+    if (formatFilter) url += `&format=${encodeURIComponent(formatFilter)}`;
+    if (modalityFilter) url += `&modality=${encodeURIComponent(modalityFilter)}`;
+
     const response = await fetch(url);
     if (!response.ok) {
       throw new Error(`Could not load brain series (HTTP ${response.status})`);
     }
     const data = await response.json();
+
+    // If multiple formats exist and user hasn't explicitly selected one, prompt them!
+    if (!formatFilter && data.availableFormats && data.availableFormats.length > 1) {
+      if (autoActivate) hideProcessing();
+      showBrainSeriesFormatDialog(mountId, path, data.availableFormats, initialSliceIndex, data.brainId);
+      return;
+    }
+
     if (!data.slices || data.slices.length === 0) {
       throw new Error("No image slices found in this brain directory");
     }
@@ -3730,6 +4107,9 @@ async function openBrainSeries(mountId, path, initialSliceIndex, autoActivate = 
       brainId: data.brainId,
       rootPath: data.rootPath,
       mountId: data.mountId,
+      selectedFormat: data.selectedFormat,
+      availableFormats: data.availableFormats || [],
+      availableModalities: data.availableModalities || [],
       sliceCount: data.sliceCount,
       totalOverlays: data.totalOverlays,
       slices: data.slices,
@@ -3741,9 +4121,10 @@ async function openBrainSeries(mountId, path, initialSliceIndex, autoActivate = 
     if (autoActivate) {
       hideProcessing();
       await switchBrainSeriesSlice(state.brainSeries.activeSliceIndex, false);
+      const formatLabel = data.availableFormats?.find(f => f.format === data.selectedFormat)?.label || data.selectedFormat || "";
       toast(
         "Brain Series Loaded",
-        `Opened ${data.brainId}: ${data.sliceCount} serial slices found (${data.totalOverlays} overlays available).`,
+        `Opened ${data.brainId}${formatLabel ? ` (${formatLabel})` : ""}: ${data.sliceCount} serial slices found (${data.totalOverlays} overlays available).`,
         "success",
         5000
       );
@@ -3751,6 +4132,102 @@ async function openBrainSeries(mountId, path, initialSliceIndex, autoActivate = 
   } catch (err) {
     if (autoActivate) hideProcessing();
     toast("Brain Series Error", err.message, "error");
+  }
+}
+
+function findSliceIndex(query) {
+  if (!state.brainSeries || !state.brainSeries.slices || state.brainSeries.slices.length === 0) return -1;
+  const q = String(query).trim().toLowerCase();
+  if (!q) return -1;
+
+  const slices = state.brainSeries.slices;
+  // 1. Direct section label match (e.g. "f1", "n1", "my1", "he1")
+  const secIdx = slices.findIndex(s => (s.section || "").toLowerCase() === q);
+  if (secIdx !== -1) return secIdx;
+
+  // 2. Numeric match (e.g. 15, or #15)
+  const cleanNumStr = q.replace(/^[a-z_#]+/i, "").trim();
+  const num = parseInt(cleanNumStr, 10);
+  if (!isNaN(num)) {
+    // Check if any slice has matching sectionNumber
+    const secNumIdx = slices.findIndex(s => s.sectionNumber === num);
+    if (secNumIdx !== -1) return secNumIdx;
+
+    // Check if 1-based index matches (1 to slices.length)
+    if (num >= 1 && num <= slices.length) {
+      return num - 1;
+    }
+  }
+
+  // 3. Substring match on filename or section
+  const subIdx = slices.findIndex(s =>
+    (s.filename || "").toLowerCase().includes(q) ||
+    (s.section || "").toLowerCase().includes(q)
+  );
+  if (subIdx !== -1) return subIdx;
+
+  return -1;
+}
+
+async function jumpToSection(query) {
+  const targetIdx = findSliceIndex(query);
+  if (targetIdx === -1) {
+    toast("Section Not Found", `Could not find section "${query}". Please enter a valid section number or label.`, "warning", 3500);
+    return false;
+  }
+  if (targetIdx === state.brainSeries.activeSliceIndex) {
+    return true;
+  }
+  await switchBrainSeriesSlice(targetIdx, true);
+  return true;
+}
+
+function showJumpSectionDialog() {
+  if (!state.brainSeries || !state.brainSeries.slices || state.brainSeries.slices.length === 0) return;
+  const activeIdx = state.brainSeries.activeSliceIndex;
+  const total = state.brainSeries.sliceCount;
+  const currentSlice = state.brainSeries.slices[activeIdx];
+  const secName = currentSlice?.section || `${activeIdx + 1}`;
+
+  if (els.jumpRangeHint) {
+    els.jumpRangeHint.textContent = `Range: 1 – ${total} (or enter section label like ${secName})`;
+  }
+  if (els.jumpSliderMaxLabel) {
+    els.jumpSliderMaxLabel.textContent = `${total}`;
+  }
+  if (els.jumpSectionSlider) {
+    els.jumpSectionSlider.min = 1;
+    els.jumpSectionSlider.max = total;
+    els.jumpSectionSlider.value = activeIdx + 1;
+  }
+  if (els.jumpSliderDisplay) {
+    els.jumpSliderDisplay.textContent = `Section ${secName} · ${activeIdx + 1} / ${total}`;
+  }
+  if (els.jumpSectionInput) {
+    els.jumpSectionInput.value = currentSlice?.sectionNumber || secName || (activeIdx + 1);
+  }
+
+  if (els.jumpSectionDropdown) {
+    els.jumpSectionDropdown.innerHTML = "";
+    state.brainSeries.slices.forEach((s, idx) => {
+      const opt = document.createElement("option");
+      opt.value = idx;
+      opt.textContent = `Section ${s.section || `#${idx + 1}`} · Slice ${idx + 1} of ${total}`;
+      if (idx === activeIdx) opt.selected = true;
+      els.jumpSectionDropdown.appendChild(opt);
+    });
+  }
+
+  els.jumpSectionDialog?.showModal();
+  if (els.jumpSectionInput) {
+    els.jumpSectionInput.focus();
+    els.jumpSectionInput.select();
+  }
+}
+
+function closeJumpSectionDialog() {
+  if (els.jumpSectionDialog?.open) {
+    els.jumpSectionDialog.close();
   }
 }
 
@@ -3767,12 +4244,108 @@ function renderSectionNav() {
   const labelText = `Section ${sectionName} · ${activeIdx + 1} / ${total}`;
 
   if (els.navSectionLabel) els.navSectionLabel.textContent = labelText;
-  if (els.hudNavLabel) els.hudNavLabel.textContent = `🧠 ${state.brainSeries.brainId} · ${labelText}`;
+  if (els.hudNavLabel) els.hudNavLabel.textContent = `🧠 ${state.brainSeries.brainId} · ${labelText} ▾`;
+
+  // Update toolbar section input and select
+  if (els.navSectionInput && document.activeElement !== els.navSectionInput) {
+    els.navSectionInput.value = currentSlice?.sectionNumber ?? sectionName;
+    els.navSectionInput.title = `Current section: ${sectionName} (#${activeIdx + 1} of ${total}). Type a section number or index and press Enter.`;
+  }
+  if (els.navSectionTotal) {
+    els.navSectionTotal.textContent = `/ ${total}`;
+  }
+  if (els.navSectionSelect) {
+    if (els.navSectionSelect.children.length !== total) {
+      els.navSectionSelect.innerHTML = "";
+      state.brainSeries.slices.forEach((s, idx) => {
+        const opt = document.createElement("option");
+        opt.value = idx;
+        opt.textContent = `${s.section || idx + 1}`;
+        els.navSectionSelect.appendChild(opt);
+      });
+    }
+    els.navSectionSelect.value = activeIdx;
+  }
 
   if (els.navPrevSection) els.navPrevSection.disabled = activeIdx <= 0;
   if (els.navNextSection) els.navNextSection.disabled = activeIdx >= total - 1;
   if (els.hudNavPrev) els.hudNavPrev.disabled = activeIdx <= 0;
   if (els.hudNavNext) els.hudNavNext.disabled = activeIdx >= total - 1;
+
+  // Format badge
+  if (els.hudFormatBadge) {
+    if (state.brainSeries.availableFormats && state.brainSeries.availableFormats.length > 1) {
+      const activeFmt = state.brainSeries.availableFormats.find(f => f.format === state.brainSeries.selectedFormat);
+      els.hudFormatBadge.textContent = `${activeFmt ? activeFmt.label.split(" ")[0] : "Format"} ▾`;
+      els.hudFormatBadge.title = `Format: ${activeFmt?.label || state.brainSeries.selectedFormat}. Click to switch format`;
+      els.hudFormatBadge.classList.remove("hidden");
+    } else {
+      els.hudFormatBadge.classList.add("hidden");
+    }
+  }
+
+  // Sister modalities HUD: Interactive toggle pills for all modalities of this section
+  if (els.hudSisterModalities) {
+    els.hudSisterModalities.innerHTML = "";
+    const currentMod = currentSlice?.modality;
+    const sisters = currentSlice?.sisterModalities || [];
+    if (sisters.length > 0 || currentMod) {
+      els.hudSisterModalities.classList.remove("hidden");
+
+      const allMods = [];
+      if (currentMod) {
+        allMods.push({
+          modality: currentMod,
+          isBase: true,
+          filename: currentSlice.filename,
+        });
+      }
+      for (const s of sisters) {
+        if (!allMods.some(m => m.modality.toLowerCase() === s.modality.toLowerCase())) {
+          allMods.push({
+            modality: s.modality,
+            isBase: false,
+            filename: s.filename,
+          });
+        }
+      }
+
+      for (const item of allMods) {
+        const layer = state.layers.find(l => (l.modality || "").toLowerCase() === item.modality.toLowerCase());
+        const isVisible = layer ? layer.visible : (state.modalitySettings[item.modality]?.visible !== false);
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = `sister-modality-pill ${isVisible ? "is-active" : "is-inactive"}`;
+        const sIcon = item.modality === "Fluoro" ? "🟢" : item.modality === "Nissl" ? "🟣" : item.modality === "Myelin" ? "🟤" : item.modality === "HE" ? "🔴" : "🔬";
+        pill.innerHTML = `${sIcon} <span>${escapeHtml(item.modality)}</span> <span class="modality-status">${isVisible ? "ON" : "OFF"}</span>`;
+        pill.title = `${item.modality}: Click to toggle overlay (${isVisible ? "Hide" : "Show"}). Alt-click to set as primary base slice.`;
+
+        pill.addEventListener("click", async (e) => {
+          if (e.altKey && !item.isBase) {
+            const sisterIdx = state.brainSeries.slices.findIndex(s => s.filename === item.filename);
+            if (sisterIdx !== -1) {
+              await switchBrainSeriesSlice(sisterIdx, true);
+              return;
+            }
+          }
+          if (layer) {
+            toggleLayer(layer);
+          } else {
+            const nextVis = !isVisible;
+            state.modalitySettings[item.modality] = {
+              ...(state.modalitySettings[item.modality] || {}),
+              visible: nextVis,
+            };
+            renderSectionNav();
+            scheduleRender();
+          }
+        });
+        els.hudSisterModalities.appendChild(pill);
+      }
+    } else {
+      els.hudSisterModalities.classList.add("hidden");
+    }
+  }
 }
 
 const renderFilmstrip = renderSectionNav;
@@ -3784,30 +4357,93 @@ async function switchBrainSeriesSlice(index, preserveView = true) {
 
   const slice = state.brainSeries.slices[index];
   const operationToken = beginImageOperation();
-  const hadOverlay = state.layers.some(l => l.kind !== "base" && l.visible);
+  const hadOverlay = state.layers.some(l => l.kind !== "base" && l.kind !== "image_overlay" && l.visible);
   const shouldKeepOverlays = state.autoClearOverlaysOnSectionChange === false;
 
   try {
-    const response = await fetch(`/api/mounts/${encodeURIComponent(slice.mountId)}/register`, {
+    const baseRegPromise = fetch(`/api/mounts/${encodeURIComponent(slice.mountId)}/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: slice.path }),
+    }).then(async (r) => {
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        throw new Error(err.detail || `Could not register slice ${slice.filename}`);
+      }
+      return r.json();
     });
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err.detail || `Could not register slice ${slice.filename}`);
-    }
-    const metadata = await response.json();
+
+    const sisters = slice.sisterModalities || [];
+    const sisterPromises = sisters.map(async (sister) => {
+      try {
+        const r = await fetch(`/api/mounts/${encodeURIComponent(sister.mountId)}/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: sister.path }),
+        });
+        if (!r.ok) return null;
+        const meta = await r.json();
+        return { sister, meta };
+      } catch {
+        return null;
+      }
+    });
+
+    const [metadata, ...sisterResults] = await Promise.all([baseRegPromise, ...sisterPromises]);
     ensureCurrentImageOperation(operationToken);
 
-    // Activate image: auto-remove previous overlays unless user chose to keep them
+    // Activate base image
     await activateImage(metadata, { preserveView, preserveOverlays: shouldKeepOverlays });
+
+    const baseLayer = state.layers.find(l => l.kind === "base");
+    if (baseLayer) {
+      baseLayer.modality = slice.modality || "Base";
+      baseLayer.name = `${slice.modality || "Base"} (${slice.filename})`;
+      baseLayer.color = modalityColor(baseLayer.modality);
+      if (state.modalitySettings[baseLayer.modality]?.visible !== undefined) {
+        baseLayer.visible = state.modalitySettings[baseLayer.modality].visible;
+      }
+      if (state.modalitySettings[baseLayer.modality]?.opacity !== undefined) {
+        baseLayer.opacity = state.modalitySettings[baseLayer.modality].opacity;
+      }
+    }
+
+    // Build sister modality overlay layers
+    const sisterLayers = [];
+    for (const item of sisterResults) {
+      if (!item || !item.meta) continue;
+      const { sister, meta: sisterMeta } = item;
+      const mod = sister.modality;
+      const userPref = state.modalitySettings[mod] || {};
+      const scale = Math.min(metadata.width / sisterMeta.width, metadata.height / sisterMeta.height);
+      const offsetX = (metadata.width - sisterMeta.width * scale) / 2;
+      const offsetY = (metadata.height - sisterMeta.height * scale) / 2;
+      const sisterLayer = {
+        id: `modality-${mod.toLowerCase()}`,
+        kind: "image_overlay",
+        modality: mod,
+        name: `${mod} (${sister.filename})`,
+        filename: sister.filename,
+        imageMetadata: sisterMeta,
+        visible: userPref.visible !== undefined ? userPref.visible : true,
+        opacity: userPref.opacity !== undefined ? userPref.opacity : modalityDefaultOpacity(mod),
+        color: modalityColor(mod),
+        scale,
+        offsetX,
+        offsetY,
+        size: 1,
+      };
+      loadOverviewForLayer(sisterLayer);
+      sisterLayers.push(sisterLayer);
+    }
+
+    const vectorOverlays = state.layers.filter(l => l.kind !== "base" && l.kind !== "image_overlay");
+    state.layers = [baseLayer, ...sisterLayers, ...vectorOverlays];
 
     // Auto-populate companion card
     if (slice.companions && slice.companions.length > 0) {
       state.companions = slice.companions;
       renderCompanionsCard();
-      // If previous slice had an overlay visible, automatically load matching companion for this slice!
       if (hadOverlay) {
         const primaryCompanion = slice.companions[0];
         if (primaryCompanion) {
@@ -3815,8 +4451,11 @@ async function switchBrainSeriesSlice(index, preserveView = true) {
         }
       }
     }
+    renderLayerList();
     renderSectionNav();
+    scheduleRender();
   } catch (err) {
+    console.error("switchBrainSeriesSlice caught error:", err.message, err.stack);
     if (imageOperationWasSuperseded(err, operationToken)) return;
     renderSectionNav();
     toast("Slice Navigation Error", err.message, "error");
@@ -3880,17 +4519,20 @@ els.minimapCanvas.addEventListener("pointerdown", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || els.shortcutsDialog.open || els.imageLibraryDialog.open || els.serverPathDialog.open) return;
+  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || els.shortcutsDialog.open || els.imageLibraryDialog.open || els.serverPathDialog.open || els.jumpSectionDialog?.open || els.formatPickerDialog?.open) return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key.toLowerCase();
   if (key === "+" || key === "=") zoomAt(1.4);
   else if (key === "-") zoomAt(1 / 1.4);
   else if (key === "f") fitImage();
   else if (key === "0") resetActualSize();
-  else if (key === "p") togglePinMode();
   else if (key === "[" || key === "]") navigateSerialSection(key === "]" ? 1 : -1);
-  else if (key === "escape") {
-    if (state.isPinning) togglePinMode();
+  else if (key === "g") {
+    if (state.brainSeries) {
+      event.preventDefault();
+      showJumpSectionDialog();
+      return;
+    }
   }
   else if (key === "l") showImageLibrary();
   else if (key === "s") showServerPathDialog();
@@ -3927,6 +4569,23 @@ if (els.addOverlayBtn) {
   });
 }
 
+if (els.closeFormatPicker) els.closeFormatPicker.addEventListener("click", closeBrainSeriesFormatDialog);
+if (els.cancelFormatPicker) els.cancelFormatPicker.addEventListener("click", closeBrainSeriesFormatDialog);
+if (els.hudFormatBadge) {
+  els.hudFormatBadge.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.brainSeries && state.brainSeries.availableFormats) {
+      showBrainSeriesFormatDialog(
+        state.brainSeries.mountId,
+        state.brainSeries.rootPath,
+        state.brainSeries.availableFormats,
+        state.brainSeries.activeSliceIndex,
+        state.brainSeries.brainId
+      );
+    }
+  });
+}
+
 if (els.closeCompanionPicker) els.closeCompanionPicker.addEventListener("click", () => els.companionPickerDialog?.close());
 if (els.cancelCompanionPicker) els.cancelCompanionPicker.addEventListener("click", () => els.companionPickerDialog?.close());
 if (els.loadAllCompanionsBtn) {
@@ -3947,6 +4606,100 @@ if (els.navPrevSection) els.navPrevSection.addEventListener("click", () => navig
 if (els.navNextSection) els.navNextSection.addEventListener("click", () => navigateSerialSection(1));
 if (els.hudNavPrev) els.hudNavPrev.addEventListener("click", (e) => { e.stopPropagation(); navigateSerialSection(-1); });
 if (els.hudNavNext) els.hudNavNext.addEventListener("click", (e) => { e.stopPropagation(); navigateSerialSection(1); });
+if (els.hudNavLabel) els.hudNavLabel.addEventListener("click", (e) => { e.stopPropagation(); showJumpSectionDialog(); });
+
+if (els.navSectionInput) {
+  els.navSectionInput.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      await jumpToSection(els.navSectionInput.value);
+      els.navSectionInput.blur();
+    }
+  });
+  els.navSectionInput.addEventListener("focus", () => {
+    els.navSectionInput.select();
+  });
+}
+
+if (els.navSectionSelect) {
+  els.navSectionSelect.addEventListener("change", async () => {
+    const targetIdx = parseInt(els.navSectionSelect.value, 10);
+    if (!isNaN(targetIdx)) {
+      await switchBrainSeriesSlice(targetIdx, true);
+    }
+  });
+}
+
+if (els.closeJumpSection) els.closeJumpSection.addEventListener("click", closeJumpSectionDialog);
+if (els.cancelJumpSection) els.cancelJumpSection.addEventListener("click", closeJumpSectionDialog);
+
+if (els.confirmJumpSection) {
+  els.confirmJumpSection.addEventListener("click", async () => {
+    const val = els.jumpSectionInput?.value || "";
+    const ok = await jumpToSection(val);
+    if (ok) closeJumpSectionDialog();
+  });
+}
+
+if (els.jumpSectionInput) {
+  els.jumpSectionInput.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const val = els.jumpSectionInput.value;
+      const ok = await jumpToSection(val);
+      if (ok) closeJumpSectionDialog();
+    }
+  });
+}
+
+if (els.jumpSectionSlider) {
+  els.jumpSectionSlider.addEventListener("input", () => {
+    const idx = parseInt(els.jumpSectionSlider.value, 10) - 1;
+    if (state.brainSeries && idx >= 0 && idx < state.brainSeries.slices.length) {
+      const s = state.brainSeries.slices[idx];
+      const secName = s?.section || `#${idx + 1}`;
+      if (els.jumpSliderDisplay) {
+        els.jumpSliderDisplay.textContent = `Section ${secName} · ${idx + 1} / ${state.brainSeries.sliceCount}`;
+      }
+      if (els.jumpSectionInput) {
+        els.jumpSectionInput.value = s?.sectionNumber || secName || (idx + 1);
+      }
+    }
+  });
+  els.jumpSectionSlider.addEventListener("change", async () => {
+    const idx = parseInt(els.jumpSectionSlider.value, 10) - 1;
+    if (state.brainSeries && idx >= 0 && idx < state.brainSeries.slices.length) {
+      await switchBrainSeriesSlice(idx, true);
+      closeJumpSectionDialog();
+    }
+  });
+}
+
+if (els.jumpSectionDropdown) {
+  els.jumpSectionDropdown.addEventListener("dblclick", async () => {
+    const idx = parseInt(els.jumpSectionDropdown.value, 10);
+    if (!isNaN(idx)) {
+      await switchBrainSeriesSlice(idx, true);
+      closeJumpSectionDialog();
+    }
+  });
+  els.jumpSectionDropdown.addEventListener("change", () => {
+    const idx = parseInt(els.jumpSectionDropdown.value, 10);
+    if (state.brainSeries && idx >= 0 && idx < state.brainSeries.slices.length) {
+      const s = state.brainSeries.slices[idx];
+      const secName = s?.section || `#${idx + 1}`;
+      if (els.jumpSliderDisplay) {
+        els.jumpSliderDisplay.textContent = `Section ${secName} · ${idx + 1} / ${state.brainSeries.sliceCount}`;
+      }
+      if (els.jumpSectionSlider) {
+        els.jumpSectionSlider.value = idx + 1;
+      }
+      if (els.jumpSectionInput) {
+        els.jumpSectionInput.value = s?.sectionNumber || secName || (idx + 1);
+      }
+    }
+  });
+}
 if (els.sectionNavHud) els.sectionNavHud.addEventListener("pointerdown", (e) => e.stopPropagation());
 if (els.alignOverlayButton) els.alignOverlayButton.addEventListener("click", () => alignOverlay(selectedLayer()));
 if (els.btn1to1Overlay) els.btn1to1Overlay.addEventListener("click", () => alignNative1to1(selectedLayer()));
@@ -3975,6 +4728,9 @@ if (els.autoClearOverlaysCheckbox) {
 }
 
 window.openBrainSeries = openBrainSeries;
+window.switchBrainSeriesSlice = switchBrainSeriesSlice;
+window.jumpToSection = jumpToSection;
+window.showJumpSectionDialog = showJumpSectionDialog;
 window.clearAllOverlays = clearAllOverlays;
 window.state = state;
 window.scheduleRender = scheduleRender;
