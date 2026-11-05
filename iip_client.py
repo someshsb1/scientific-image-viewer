@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import os
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,9 +82,13 @@ class IIPClient:
         self.retries = retries
         # Never send private FIF paths through an environment-configured proxy.
         self._opener = build_opener(ProxyHandler({}))
+        # Kakadu in iipsrv is prone to memory faults under unconstrained thread bursts.
+        # Throttling concurrent in-flight requests ensures crash-free throughput.
+        concurrency = max(1, int(os.environ.get("NEUROSCOPE_IIP_CONCURRENCY", "8")))
+        self._semaphore = threading.BoundedSemaphore(concurrency)
         self._pool = (
             urllib3.PoolManager(
-                maxsize=32,
+                maxsize=max(32, concurrency * 2),
                 num_pools=4,
                 headers={"User-Agent": "NeuroScope/1.0", "Accept": "*/*"},
             )
@@ -103,31 +109,36 @@ class IIPClient:
         request_retries = self.retries if retries is None else retries
         for attempt in range(request_retries + 1):
             try:
-                if self._pool is not None:
-                    resp = self._pool.request(
-                        "GET",
-                        url,
-                        timeout=request_timeout,
-                        preload_content=False,
-                        retries=False,
-                    )
-                    try:
-                        body = resp.read(limit + 1)
-                        content_type = resp.headers.get("Content-Type", "")
-                        if len(body) > limit:
-                            raise IIPError("IIPImage response exceeded the safety limit")
-                        if resp.status >= 400:
-                            raise IIPError(f"IIPImage returned HTTP {resp.status}")
-                        return body, content_type
-                    finally:
-                        resp.release_conn()
-                else:
-                    request = Request(url, headers={"Accept": "*/*", "User-Agent": "NeuroScope/1.0"})
-                    with self._opener.open(request, timeout=request_timeout) as response:
-                        body = response.read(limit + 1)
-                        if len(body) > limit:
-                            raise IIPError("IIPImage response exceeded the safety limit")
-                        return body, response.headers.get_content_type()
+                with self._semaphore:
+                    if self._pool is not None:
+                        resp = self._pool.request(
+                            "GET",
+                            url,
+                            timeout=request_timeout,
+                            preload_content=False,
+                            retries=False,
+                        )
+                        try:
+                            body = resp.read(limit + 1)
+                            content_type = resp.headers.get("Content-Type", "")
+                            if len(body) > limit:
+                                raise IIPError("IIPImage response exceeded the safety limit")
+                            if resp.status in {502, 503, 504}:
+                                if attempt < request_retries:
+                                    time.sleep(0.1 * (attempt + 1))
+                                    continue
+                            if resp.status >= 400:
+                                raise IIPError(f"IIPImage returned HTTP {resp.status}")
+                            return body, content_type
+                        finally:
+                            resp.release_conn()
+                    else:
+                        request = Request(url, headers={"Accept": "*/*", "User-Agent": "NeuroScope/1.0"})
+                        with self._opener.open(request, timeout=request_timeout) as response:
+                            body = response.read(limit + 1)
+                            if len(body) > limit:
+                                raise IIPError("IIPImage response exceeded the safety limit")
+                            return body, response.headers.get_content_type()
             except IIPError:
                 raise
             except (HTTPError, URLError, TimeoutError, socket.timeout, OSError, Exception):

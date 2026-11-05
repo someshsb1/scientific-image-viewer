@@ -738,7 +738,7 @@ def iip_ready_fields(
         "displayWindows": windows,
         "displayWindowSource": window_source,
         "tileBackend": "iip",
-        "decoder": "IIPImage / Kakadu",
+        "decoder": "IIPImage / Rust (OpenJPEG)" if ":8089" in IIP_URL else "IIPImage / Kakadu (iipsrv)",
         "readyAt": utc_now(),
     }
 
@@ -1864,6 +1864,10 @@ def get_image_companions(image_id: str) -> dict:
         return {"imageId": image_id, "imageStem": Path(metadata.get("filename", "")).stem, "companions": []}
 
 
+_COMPANION_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
+_COMPANION_CACHE_TTL = 300.0  # 5 minutes
+
+
 def find_companion_overlays_for_source(
     mounted_source: Path,
     mount_id: str | None = None,
@@ -1872,6 +1876,13 @@ def find_companion_overlays_for_source(
     """Find matching .json and .swc overlay files for an image source."""
     if not mounted_source.exists():
         return []
+
+    cache_key = (str(mounted_source), mount_id, limit)
+    now = time.time()
+    if cache_key in _COMPANION_CACHE:
+        cached_time, cached_val = _COMPANION_CACHE[cache_key]
+        if now - cached_time < _COMPANION_CACHE_TTL:
+            return cached_val
 
     stem = mounted_source.stem
     clean_stem = re.sub(r"(_lossy|_lossless)$", "", stem, flags=re.IGNORECASE)
@@ -1922,28 +1933,35 @@ def find_companion_overlays_for_source(
                 add_candidate(f)
 
     # 3. Known sibling pipeline directories (e.g. ancestor / dm2doutputs / ... / whole_image)
-    for ancestor in [parent, parent.parent, parent.parent.parent, parent.parent.parent.parent]:
-        if not ancestor.is_dir():
-            continue
-        for pipeline_dir_name in ["dm2doutputs", "outputs", "segmentations", "swc"]:
-            pipeline_dir = ancestor / pipeline_dir_name
-            if pipeline_dir.is_dir():
-                for match in pipeline_dir.glob(f"*/{clean_stem}*"):
-                    if match.is_dir():
-                        for f in match.rglob("*.json"):
-                            add_candidate(f)
-                        for f in match.rglob("*.swc"):
-                            add_candidate(f)
-                for match in pipeline_dir.glob(f"*{section_token}*"):
-                    if match.is_file():
-                        add_candidate(match)
-                    elif match.is_dir():
-                        for f in match.glob(f"*{section_token}*.json"):
-                            add_candidate(f)
-                        for f in match.glob(f"*{section_token}*.swc"):
-                            add_candidate(f)
-                        for f in (match / "whole_image").glob("*.json"):
-                            add_candidate(f)
+    if len(candidates) < limit:
+        for ancestor in [parent, parent.parent, parent.parent.parent, parent.parent.parent.parent]:
+            if not ancestor.is_dir():
+                continue
+            for pipeline_dir_name in ["dm2doutputs", "outputs", "segmentations", "swc"]:
+                pipeline_dir = ancestor / pipeline_dir_name
+                if pipeline_dir.is_dir():
+                    for match in pipeline_dir.glob(f"*/{clean_stem}*"):
+                        if match.is_dir():
+                            for f in match.glob("*.json"):
+                                add_candidate(f)
+                            for f in (match / "whole_image").glob("*.json"):
+                                add_candidate(f)
+                            for f in match.glob("*.swc"):
+                                add_candidate(f)
+                    for match in pipeline_dir.glob(f"*{section_token}*"):
+                        if match.is_file():
+                            add_candidate(match)
+                        elif match.is_dir():
+                            for f in match.glob("*.json"):
+                                add_candidate(f)
+                            for f in (match / "whole_image").glob("*.json"):
+                                add_candidate(f)
+                            for f in match.glob("*.swc"):
+                                add_candidate(f)
+                    if len(candidates) >= limit:
+                        break
+            if len(candidates) >= limit:
+                break
 
     results = []
     for cand in candidates[:limit]:
@@ -1996,6 +2014,7 @@ def find_companion_overlays_for_source(
         0 if clean_stem in item["filename"] else 1,
         -item["size"]
     ))
+    _COMPANION_CACHE[cache_key] = (now, results)
     return results
 
 
