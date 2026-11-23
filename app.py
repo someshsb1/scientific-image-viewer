@@ -2181,20 +2181,49 @@ MODALITY_CODE_MAP = {
 
 def parse_slice_modality_and_section(filename: str) -> tuple[Optional[str], Optional[int], Optional[str]]:
     """Extract modality name, section number, and chamber from slice filename."""
-    m = re.search(r"[-_]([A-Za-z]+)(\d+)[-_]", filename)
+    # 1. Modality detection (e.g. -N219-, -HE10-, -F1-, -MY1-, or _Nissl_)
     modality = None
-    section = None
+    m = re.search(r"[-_]([A-Za-z]+)\d*[-_]", filename)
     if m:
         code = m.group(1).lower()
-        modality = MODALITY_CODE_MAP.get(code, m.group(1).capitalize())
+        if code in MODALITY_CODE_MAP:
+            modality = MODALITY_CODE_MAP[code]
+        elif len(m.group(1)) <= 6 and not re.search(r"\b(section|sample|demo|run)\b", m.group(1), re.IGNORECASE):
+            modality = m.group(1).capitalize()
+
+    # 2. Section number detection:
+    # Scientific serial section filenames have the true anatomical section number at the end
+    # right before _lossy, _lossless, or the file extension:
+    # e.g. ..._PTM999_1_0219_lossy.jp2 -> 219
+    # e.g. ..._PMD3896_3_0042_lossless.jp2 -> 42
+    # e.g. ..._1_0100.tif -> 100
+    section = None
+    end_sec_m = re.search(r"_(\d{1,6})(?:_lossy|_lossless)?\.[^.]+$", filename, flags=re.IGNORECASE)
+    if end_sec_m:
         try:
-            section = int(m.group(2))
+            section = int(end_sec_m.group(1))
         except ValueError:
             pass
+
+    # Fallback if trailing section number pattern was not found
+    if section is None:
+        num_m = re.search(r"[-_][A-Za-z]+(\d+)[-_]", filename)
+        if num_m:
+            try:
+                section = int(num_m.group(1))
+            except ValueError:
+                pass
+
+    # 3. Chamber detection: e.g. _1_0219_ -> chamber 1, _3_0042_ -> chamber 3
     chamber = None
-    ch_m = re.search(r"_([12])_\d+", filename)
+    ch_m = re.search(r"_([0-9]+)_\d+(?:_lossy|_lossless)?\.[^.]+$", filename, flags=re.IGNORECASE)
     if ch_m:
         chamber = ch_m.group(1)
+    else:
+        ch_m2 = re.search(r"_([0-9])_\d+", filename)
+        if ch_m2:
+            chamber = ch_m2.group(1)
+
     return modality, section, chamber
 
 
@@ -2202,9 +2231,7 @@ def natural_slice_key(filename: str) -> tuple:
     modality, section_num, chamber = parse_slice_modality_and_section(filename)
     if section_num is not None:
         ch_num = int(chamber) if chamber and chamber.isdigit() else 0
-        idx_match = re.search(r"_(\d+)(?:\.|\_|$)", filename)
-        idx_num = int(idx_match.group(1)) if idx_match else 0
-        return (section_num, ch_num, modality or "", idx_num, filename)
+        return (section_num, ch_num, modality or "", filename)
     f_match = re.search(r"-([A-Za-z]*)(\d+)-", filename, flags=re.IGNORECASE)
     f_num = int(f_match.group(2)) if f_match else 0
     idx_match = re.search(r"_(\d+)(?:\.|\_|$)", filename)
@@ -2213,6 +2240,15 @@ def natural_slice_key(filename: str) -> tuple:
 
 
 def extract_section_label(filename: str) -> str:
+    modality, section_num, chamber = parse_slice_modality_and_section(filename)
+    if section_num is not None:
+        mod_prefix = ""
+        m = re.search(r"[-_]([A-Za-z]+)\d*[-_]", filename)
+        if m:
+            code = m.group(1).upper()
+            if code.lower() in MODALITY_CODE_MAP:
+                mod_prefix = code
+        return f"{mod_prefix}{section_num}" if mod_prefix else str(section_num)
     m = re.search(r"[-_]([A-Za-z]+\d+)[-_]", filename)
     if m:
         return m.group(1).upper()
@@ -2449,6 +2485,8 @@ def get_brain_series(
 
     total_companions = sum(len(s["companions"]) for s in slices)
 
+    max_sec_num = max((s["sectionNumber"] for s in slices if s.get("sectionNumber") is not None), default=len(slices))
+
     res = {
         "brainId": brain_name,
         "rootPath": mounted_relative_path(root, target_dir),
@@ -2457,6 +2495,7 @@ def get_brain_series(
         "availableFormats": available_formats,
         "availableModalities": available_modalities,
         "sliceCount": len(slices),
+        "maxSectionNumber": max_sec_num,
         "totalOverlays": total_companions,
         "slices": slices,
     }

@@ -4412,11 +4412,16 @@ function findSliceIndex(query) {
   const secIdx = slices.findIndex(s => (s.section || "").toLowerCase() === q);
   if (secIdx !== -1) return secIdx;
 
-  // 2. Numeric match (e.g. 15, or #15)
+  // 2. Numeric match (e.g. 15, 219, 0219, or #15)
   const cleanNumStr = q.replace(/^[a-z_#]+/i, "").trim();
   const num = parseInt(cleanNumStr, 10);
   if (!isNaN(num)) {
-    // Check if any slice has matching sectionNumber
+    // Check if any slice has matching sectionNumber, preferring the currently active modality
+    const activeModality = (state.image?.modality || state.layers.find(l => l.kind === "base")?.modality || "").toLowerCase();
+    if (activeModality) {
+      const matchModIdx = slices.findIndex(s => s.sectionNumber === num && (s.modality || "").toLowerCase() === activeModality);
+      if (matchModIdx !== -1) return matchModIdx;
+    }
     const secNumIdx = slices.findIndex(s => s.sectionNumber === num);
     if (secNumIdx !== -1) return secNumIdx;
 
@@ -4456,8 +4461,9 @@ function showJumpSectionDialog() {
   const currentSlice = state.brainSeries.slices[activeIdx];
   const secName = currentSlice?.section || `${activeIdx + 1}`;
 
+  const maxSec = state.brainSeries.maxSectionNumber || total;
   if (els.jumpRangeHint) {
-    els.jumpRangeHint.textContent = `Range: 1 – ${total} (or enter section label like ${secName})`;
+    els.jumpRangeHint.textContent = `Range: Section 1 – ${maxSec} (${total} slices total · or enter label like ${secName})`;
   }
   if (els.jumpSliderMaxLabel) {
     els.jumpSliderMaxLabel.textContent = `${total}`;
@@ -4514,12 +4520,13 @@ function renderSectionNav() {
   if (els.hudNavLabel) els.hudNavLabel.textContent = `🧠 ${state.brainSeries.brainId} · ${labelText} ▾`;
 
   // Update toolbar section input and select
+  const maxSec = state.brainSeries.maxSectionNumber || total;
   if (els.navSectionInput && document.activeElement !== els.navSectionInput) {
     els.navSectionInput.value = currentSlice?.sectionNumber ?? sectionName;
-    els.navSectionInput.title = `Current section: ${sectionName} (#${activeIdx + 1} of ${total}). Type a section number or index and press Enter.`;
+    els.navSectionInput.title = `Current section: ${sectionName} (#${activeIdx + 1} of ${total} slices). Type a section number (1–${maxSec}) and press Enter.`;
   }
   if (els.navSectionTotal) {
-    els.navSectionTotal.textContent = `/ ${total}`;
+    els.navSectionTotal.textContent = `/ ${maxSec}`;
   }
   if (els.navSectionSelect) {
     if (els.navSectionSelect.children.length !== total) {
