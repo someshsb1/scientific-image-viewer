@@ -24,7 +24,7 @@ reads nor changes the live Nginx configuration and does not start or reload a
 server:
 
 ```bash
-cd /home/mitralab/scientific-image-viewer
+cd /path/to/scientific-image-viewer
 mkdir -p /tmp/neuroscope-nginx-validation-cache
 nginx -p "$PWD/deploy/nginx/" -c syntax-test.conf -t
 rmdir /tmp/neuroscope-nginx-validation-cache
@@ -37,7 +37,7 @@ First install the reviewed snippet and make a fixed rollback copy outside
 `sites-enabled` (where an extra copy could itself be loaded by Nginx):
 
 ```bash
-cd /home/mitralab/scientific-image-viewer
+cd /path/to/scientific-image-viewer
 sudo install -D -o root -g root -m 0644 \
   deploy/nginx/neuroscope-iip.location.conf \
   /etc/nginx/snippets/neuroscope-iip.location.conf
@@ -73,7 +73,7 @@ preserves special characters in mounted paths:
 
 ```bash
 curl --fail-with-body --get \
-  --data-urlencode 'FIF=/nfs/data/main/path/to/image.jp2' \
+  --data-urlencode 'FIF=/path/to/mounted/image.jp2' \
   --data-urlencode 'OBJ=Max-size' \
   --data-urlencode 'OBJ=Tile-size' \
   --data-urlencode 'OBJ=Resolution-number' \
